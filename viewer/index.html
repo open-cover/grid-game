@@ -1,0 +1,767 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>JAX Grid — Ant Farm &amp; LOS Dashboard</title>
+<style>
+  :root {
+    --bg: #0f1117;
+    --panel: #171a23;
+    --border: #2a2f3d;
+    --text: #e6e9f2;
+    --muted: #8b93a7;
+    --blue: #4da3ff;
+    --red: #ff5c6c;
+    --cyan: #38e8ff;
+    --amber: #f5b942;
+    --green: #4ade80;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    display: flex;
+    height: 100vh;
+    overflow: hidden;
+  }
+  .stage {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    min-width: 0;
+  }
+  canvas {
+    background: #12151e;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    cursor: crosshair;
+    max-width: 100%;
+    max-height: 100%;
+    image-rendering: crisp-edges;
+  }
+  .sidebar {
+    width: 320px;
+    background: var(--panel);
+    border-left: 1px solid var(--border);
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    overflow-y: auto;
+  }
+  h1 {
+    font-size: 16px;
+    margin: 0;
+    letter-spacing: 0.02em;
+  }
+  .sub {
+    font-size: 12px;
+    color: var(--muted);
+    margin-top: 2px;
+  }
+  .card {
+    background: #12151d;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .card-title {
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--muted);
+    font-weight: 600;
+  }
+  .row {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+  }
+  .row-between {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  button {
+    background: #222736;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 7px 10px;
+    font-size: 13px;
+    cursor: pointer;
+    font-weight: 500;
+    transition: background 0.1s, border-color 0.1s;
+  }
+  button:hover { background: #2c3347; }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  button.active {
+    background: #25416b;
+    border-color: var(--blue);
+    color: #fff;
+  }
+  button.primary {
+    background: #2563eb;
+    border-color: #3b82f6;
+    color: #fff;
+  }
+  button.primary:hover { background: #1d4ed8; }
+  input[type="number"] {
+    background: #0f1117;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 8px;
+    font-size: 13px;
+    width: 100%;
+    min-width: 0;
+  }
+  .badge {
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+  }
+  .badge.history { background: rgba(74, 222, 128, 0.16); color: var(--green); }
+  .badge.live { background: rgba(245, 185, 66, 0.18); color: var(--amber); }
+  .badge.atk { background: rgba(77, 163, 255, 0.18); color: var(--blue); }
+  .badge.def { background: rgba(255, 92, 108, 0.18); color: var(--red); }
+  .stat { font-size: 13px; font-variant-numeric: tabular-nums; }
+  .legend {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px 10px;
+    font-size: 12px;
+    color: #cbd2e2;
+  }
+  .leg-item { display: flex; align-items: center; gap: 7px; }
+  .swatch {
+    width: 13px;
+    height: 13px;
+    border-radius: 3px;
+    flex-shrink: 0;
+  }
+  .hint {
+    font-size: 11px;
+    color: var(--muted);
+    line-height: 1.45;
+  }
+</style>
+</head>
+<body>
+  <div class="stage">
+    <canvas id="board" width="750" height="750"></canvas>
+  </div>
+
+  <aside class="sidebar">
+    <div>
+      <h1>JAX Grid Ant Farm</h1>
+      <div class="sub">50×50 block walls · alternating turns · on-the-fly LOS</div>
+    </div>
+
+    <div class="card">
+      <div class="row-between">
+        <span class="card-title">Simulation Mode</span>
+        <span id="tpsStat" class="stat" style="color: var(--muted);">0.0 tps</span>
+      </div>
+      <div class="row">
+        <button id="btnAuto" class="active" style="flex:1;">Auto (Fast)</button>
+        <button id="btnManual" style="flex:1;">Manual</button>
+      </div>
+      <div class="row">
+        <button id="btnPrev" style="flex:1;">◀ Prev Turn</button>
+        <button id="btnNext" style="flex:1;">Next Turn ▶</button>
+      </div>
+      <div class="row">
+        <input id="gotoInput" type="number" min="0" step="1" placeholder="Turn #" />
+        <button id="btnGoto" class="primary">Go</button>
+        <button id="btnSkipSetup" title="Jump to end of setup phase">Skip Setup</button>
+      </div>
+      <div class="row-between stat">
+        <span>Turn <strong id="turnNum">0</strong> / <span id="maxTurn">0</span> <span id="phaseDetail" style="color:var(--muted);"></span></span>
+        <span id="sourceBadge" class="badge live">LIVE</span>
+      </div>
+      <div class="row-between stat">
+        <span>Next to act:</span>
+        <span id="teamBadge" class="badge def">SETUP (DEF)</span>
+      </div>
+      <div class="row-between stat" style="font-size:12px;">
+        <span style="color:var(--muted);">Wall budget left:</span>
+        <span id="budgetStat" style="font-variant-numeric:tabular-nums;">—</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <span class="card-title">View / Line of Sight</span>
+      <div class="row">
+        <button id="povGod" class="active" style="flex:1;">God</button>
+        <button id="povAtk" style="flex:1;">Atk</button>
+        <button id="povDef" style="flex:1;">Def</button>
+      </div>
+      <div id="selectedInfo" class="hint">
+        Click any dude on the grid to solo its exact LOS cone.
+      </div>
+      <button id="btnClearSel" style="display:none;">Clear Agent Selection</button>
+    </div>
+
+    <div class="card">
+      <span class="card-title">World / Seed / Time Limit</span>
+      <div class="row">
+        <input id="seedInput" type="number" step="1" value="42" title="PRNG Seed" />
+        <button id="btnRandSeed" title="Random seed">🎲</button>
+      </div>
+      <div class="row">
+        <span class="hint" style="white-space:nowrap;">Time limit:</span>
+        <input id="limitInput" type="number" min="1" step="10" value="200" title="Max turns per round" />
+        <button id="btnReset" class="primary" style="white-space:nowrap;">New Map</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <span class="card-title">Legend</span>
+      <div class="legend">
+        <div class="leg-item"><span class="swatch" style="background:#566075;"></span>Opaque wall</div>
+        <div class="leg-item"><span class="swatch" style="background:rgba(56,232,255,0.35); border:1px solid #38e8ff;"></span>2-way glass</div>
+        <div class="leg-item"><span class="swatch" style="background:linear-gradient(90deg,#303746 50%,#38e8ff 50%);"></span>1-way glass (→)</div>
+        <div class="leg-item"><span class="swatch" style="background:rgba(77,163,255,0.18); border:1px dashed #4da3ff;"></span>Atk spawn</div>
+        <div class="leg-item"><span class="swatch" style="background:#4da3ff; border-radius:50%;"></span>Attacker</div>
+        <div class="leg-item"><span class="swatch" style="background:#ff5c6c; border-radius:50%;"></span>Defender</div>
+      </div>
+      <div class="hint">
+        Shortcuts: <b>←</b> Prev · <b>→</b> / <b>Space</b> Next (Manual) · <b>A</b> Toggle Auto/Manual
+      </div>
+    </div>
+  </aside>
+
+<script>
+const TILE_EMPTY = 0;
+const TILE_OPAQUE = 1;
+const TILE_GLASS_2WAY = 2;
+const TILE_ONEWAY_N = 3;
+const TILE_ONEWAY_E = 4;
+const TILE_ONEWAY_S = 5;
+const TILE_ONEWAY_W = 6;
+
+const PHASE_SETUP = 0;
+const PHASE_PLAY = 1;
+
+const DIR_NAMES = ["N", "E", "S", "W"];
+const DIR_ANGLES = [-Math.PI / 2, 0, Math.PI / 2, Math.PI];
+const ACTION_NAMES = ["Move N", "Move E", "Move S", "Move W", "Face N", "Face E", "Face S", "Face W"];
+
+const canvas = document.getElementById("board");
+const ctx = canvas.getContext("2d");
+
+let meta = null;
+let currentFrame = null;
+let currentGrid = null; // Uint8Array(H * W)
+let currentVis = null; // Uint8Array(N_AGENTS * H * W)
+let maxTurn = 0;
+let autoMode = true;
+let inFlight = false;
+let pov = "god"; // "god" | "atk" | "def"
+let selectedAgent = null;
+
+// TPS tracking
+let tpsCount = 0;
+let tpsLastTime = performance.now();
+
+function unpackGrid(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function unpackVis(b64, nAgents, gridSize) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  const total = nAgents * gridSize * gridSize;
+  const out = new Uint8Array(total);
+  for (let i = 0; i < total; i++) {
+    out[i] = (bytes[i >> 3] >> (i & 7)) & 1;
+  }
+  return out;
+}
+
+function setMode(isAuto) {
+  autoMode = isAuto;
+  document.getElementById("btnAuto").classList.toggle("active", autoMode);
+  document.getElementById("btnManual").classList.toggle("active", !autoMode);
+  if (autoMode) {
+    tpsCount = 0;
+    tpsLastTime = performance.now();
+    pumpAuto();
+  } else {
+    document.getElementById("tpsStat").textContent = "manual";
+  }
+}
+
+function setPov(newPov) {
+  pov = newPov;
+  document.getElementById("povGod").classList.toggle("active", pov === "god");
+  document.getElementById("povAtk").classList.toggle("active", pov === "atk");
+  document.getElementById("povDef").classList.toggle("active", pov === "def");
+  render();
+}
+
+function applyFramePayload(data) {
+  maxTurn = data.max_turn;
+  currentFrame = data.frame;
+  currentGrid = unpackGrid(currentFrame.grid_b64);
+  currentVis = unpackVis(currentFrame.vis_b64, meta.n_agents, meta.grid_size);
+
+  document.getElementById("turnNum").textContent = currentFrame.turn;
+  document.getElementById("maxTurn").textContent = maxTurn;
+  if (data.max_turns !== undefined) {
+    meta.max_turns = data.max_turns;
+  }
+
+  const phaseDetail = document.getElementById("phaseDetail");
+  if (currentFrame.phase === PHASE_SETUP) {
+    phaseDetail.textContent = `(setup ${currentFrame.turn}/${meta.setup_turns})`;
+  } else {
+    phaseDetail.textContent = `(play ${currentFrame.play_turn}/${meta.max_turns})`;
+  }
+
+  const [bOp, bG2, bOw] = currentFrame.budget;
+  document.getElementById("budgetStat").textContent = `${bOp} op · ${bG2} 2w · ${bOw} 1w`;
+
+  const badge = document.getElementById("sourceBadge");
+  if (currentFrame.done) {
+    badge.textContent = data.from_history ? "DONE (HIST)" : "DONE";
+    badge.className = "badge def";
+    if (autoMode) setMode(false);
+  } else if (data.from_history) {
+    badge.textContent = "HISTORY";
+    badge.className = "badge history";
+  } else {
+    badge.textContent = "LIVE";
+    badge.className = "badge live";
+  }
+
+  const teamBadge = document.getElementById("teamBadge");
+  if (currentFrame.done) {
+    teamBadge.textContent = "TIME UP";
+    teamBadge.className = "badge live";
+  } else if (currentFrame.phase === PHASE_SETUP) {
+    teamBadge.textContent = "SETUP (DEF)";
+    teamBadge.className = "badge def";
+  } else if (currentFrame.active_team === 0) {
+    teamBadge.textContent = "ATTACKERS";
+    teamBadge.className = "badge atk";
+  } else {
+    teamBadge.textContent = "DEFENDERS";
+    teamBadge.className = "badge def";
+  }
+
+  document.getElementById("btnPrev").disabled = currentFrame.turn <= 0;
+  document.getElementById("btnNext").disabled = currentFrame.done;
+  document.getElementById("btnSkipSetup").disabled =
+    currentFrame.phase !== PHASE_SETUP || meta.setup_turns <= 0;
+  updateSelectedInfo();
+  render();
+}
+
+function updateSelectedInfo() {
+  const el = document.getElementById("selectedInfo");
+  const btn = document.getElementById("btnClearSel");
+  if (selectedAgent === null || !currentFrame) {
+    el.textContent = "Click any dude on the grid to solo its exact LOS cone.";
+    btn.style.display = "none";
+    return;
+  }
+  const isAtk = selectedAgent < meta.n_attackers;
+  const [y, x] = currentFrame.pos[selectedAgent];
+  const f = DIR_NAMES[currentFrame.facing[selectedAgent]];
+  const lastAct = currentFrame.last_actions ? ACTION_NAMES[currentFrame.last_actions[selectedAgent]] : "—";
+  el.innerHTML =
+    `<b>${isAtk ? "Attacker" : "Defender"} #${selectedAgent}</b> · ` +
+    `pos (${y}, ${x}) · facing <b>${f}</b> · last: ${lastAct}`;
+  btn.style.display = "block";
+}
+
+async function fetchTurn(t) {
+  if (inFlight) return;
+  inFlight = true;
+  try {
+    const res = await fetch(`/api/turn?t=${Math.max(0, Math.floor(t))}`);
+    if (!res.ok) return;
+    const data = await res.json();
+    applyFramePayload(data);
+  } finally {
+    inFlight = false;
+  }
+}
+
+async function resetWorld(seed, maxTurns) {
+  const wasAuto = autoMode;
+  autoMode = false;
+  while (inFlight) await new Promise(r => setTimeout(r, 10));
+  inFlight = true;
+  try {
+    const params = new URLSearchParams();
+    if (seed !== undefined && !Number.isNaN(seed)) params.set("seed", seed);
+    if (maxTurns !== undefined && !Number.isNaN(maxTurns) && maxTurns > 0) {
+      params.set("max_turns", maxTurns);
+    }
+    const qs = params.toString();
+    const url = qs ? `/api/reset?${qs}` : "/api/reset";
+    const res = await fetch(url, { method: "POST" });
+    const data = await res.json();
+    meta = data;
+    document.getElementById("seedInput").value = meta.seed;
+    document.getElementById("limitInput").value = meta.max_turns;
+    selectedAgent = null;
+    applyFramePayload(data);
+  } finally {
+    inFlight = false;
+  }
+  setMode(wasAuto);
+}
+
+async function pumpAuto() {
+  if (!autoMode || !currentFrame || currentFrame.done || inFlight) return;
+  await fetchTurn(currentFrame.turn + 1);
+  tpsCount++;
+  const now = performance.now();
+  if (now - tpsLastTime >= 500) {
+    const tps = (tpsCount * 1000) / (now - tpsLastTime);
+    document.getElementById("tpsStat").textContent = `${tps.toFixed(1)} tps`;
+    tpsCount = 0;
+    tpsLastTime = now;
+  }
+  if (autoMode && !currentFrame.done) {
+    requestAnimationFrame(pumpAuto);
+  }
+}
+
+function drawOneWayArrow(cx, cy, cell, tile) {
+  // Draw opaque backing on the blocking side, glowing cyan glass + tiny arrow pointing in see-through dir
+  ctx.fillStyle = "#2b3242";
+  ctx.fillRect(cx, cy, cell, cell);
+
+  ctx.fillStyle = "rgba(56, 232, 255, 0.25)";
+  ctx.fillRect(cx + 1, cy + 1, cell - 2, cell - 2);
+
+  // Highlight see-through exit edge in bright cyan, blocking entry edge in dark slate
+  const t = Math.max(2, cell * 0.2);
+  ctx.fillStyle = "#38e8ff";
+  if (tile === TILE_ONEWAY_N) ctx.fillRect(cx, cy, cell, t);
+  if (tile === TILE_ONEWAY_S) ctx.fillRect(cx, cy + cell - t, cell, t);
+  if (tile === TILE_ONEWAY_E) ctx.fillRect(cx + cell - t, cy, t, cell);
+  if (tile === TILE_ONEWAY_W) ctx.fillRect(cx, cy, t, cell);
+
+  ctx.fillStyle = "#111520";
+  if (tile === TILE_ONEWAY_N) ctx.fillRect(cx, cy + cell - t, cell, t);
+  if (tile === TILE_ONEWAY_S) ctx.fillRect(cx, cy, cell, t);
+  if (tile === TILE_ONEWAY_E) ctx.fillRect(cx, cy, t, cell);
+  if (tile === TILE_ONEWAY_W) ctx.fillRect(cx + cell - t, cy, t, cell);
+
+  // Tiny center chevron in see-through direction
+  const mx = cx + cell / 2;
+  const my = cy + cell / 2;
+  const r = cell * 0.22;
+  ctx.strokeStyle = "#d9fbff";
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  if (tile === TILE_ONEWAY_N) {
+    ctx.moveTo(mx - r, my + r * 0.5); ctx.lineTo(mx, my - r * 0.6); ctx.lineTo(mx + r, my + r * 0.5);
+  } else if (tile === TILE_ONEWAY_S) {
+    ctx.moveTo(mx - r, my - r * 0.5); ctx.lineTo(mx, my + r * 0.6); ctx.lineTo(mx + r, my - r * 0.5);
+  } else if (tile === TILE_ONEWAY_E) {
+    ctx.moveTo(mx - r * 0.5, my - r); ctx.lineTo(mx + r * 0.6, my); ctx.lineTo(mx - r * 0.5, my + r);
+  } else if (tile === TILE_ONEWAY_W) {
+    ctx.moveTo(mx + r * 0.5, my - r); ctx.lineTo(mx - r * 0.6, my); ctx.lineTo(mx + r * 0.5, my + r);
+  }
+  ctx.stroke();
+}
+
+function render() {
+  if (!meta || !currentFrame || !currentGrid || !currentVis) return;
+  const G = meta.grid_size;
+  const cell = canvas.width / G;
+  const stride = G * G;
+
+  ctx.fillStyle = "#12151e";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  // Subtle grid lines
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.035)";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let i = 1; i < G; i++) {
+    const p = i * cell;
+    ctx.moveTo(p, 0); ctx.lineTo(p, canvas.height);
+    ctx.moveTo(0, p); ctx.lineTo(canvas.width, p);
+  }
+  ctx.stroke();
+
+  // Attacker 10x10 spawn zone highlight
+  const sp = meta.spawn_size * cell;
+  ctx.fillStyle = "rgba(77, 163, 255, 0.05)";
+  ctx.fillRect(0, 0, sp, sp);
+  ctx.save();
+  ctx.strokeStyle = "rgba(77, 163, 255, 0.35)";
+  ctx.setLineDash([4, 4]);
+  ctx.strokeRect(0.5, 0.5, sp - 1, sp - 1);
+  ctx.restore();
+
+  // Compute vision overlays
+  for (let y = 0; y < G; y++) {
+    for (let x = 0; x < G; x++) {
+      const idx = y * G + x;
+      let atkSee = 0;
+      let defSee = 0;
+      for (let a = 0; a < meta.n_attackers; a++) {
+        if (currentVis[a * stride + idx]) { atkSee = 1; break; }
+      }
+      for (let a = meta.n_attackers; a < meta.n_agents; a++) {
+        if (currentVis[a * stride + idx]) { defSee = 1; break; }
+      }
+
+      const cx = x * cell;
+      const cy = y * cell;
+
+      if (selectedAgent !== null) {
+        const selSee = currentVis[selectedAgent * stride + idx];
+        if (selSee) {
+          ctx.fillStyle = "rgba(250, 215, 85, 0.28)";
+          ctx.fillRect(cx, cy, cell, cell);
+        } else {
+          ctx.fillStyle = "rgba(5, 7, 12, 0.55)";
+          ctx.fillRect(cx, cy, cell, cell);
+        }
+      } else if (pov === "god") {
+        if (atkSee && defSee) {
+          ctx.fillStyle = "rgba(185, 110, 255, 0.24)";
+          ctx.fillRect(cx, cy, cell, cell);
+        } else if (atkSee) {
+          ctx.fillStyle = "rgba(77, 163, 255, 0.20)";
+          ctx.fillRect(cx, cy, cell, cell);
+        } else if (defSee) {
+          ctx.fillStyle = "rgba(255, 92, 108, 0.20)";
+          ctx.fillRect(cx, cy, cell, cell);
+        }
+      } else if (pov === "atk") {
+        if (atkSee) {
+          ctx.fillStyle = "rgba(77, 163, 255, 0.20)";
+          ctx.fillRect(cx, cy, cell, cell);
+        } else {
+          ctx.fillStyle = "rgba(5, 7, 12, 0.68)";
+          ctx.fillRect(cx, cy, cell, cell);
+        }
+      } else if (pov === "def") {
+        if (defSee) {
+          ctx.fillStyle = "rgba(255, 92, 108, 0.20)";
+          ctx.fillRect(cx, cy, cell, cell);
+        } else {
+          ctx.fillStyle = "rgba(5, 7, 12, 0.68)";
+          ctx.fillRect(cx, cy, cell, cell);
+        }
+      }
+    }
+  }
+
+  // Draw walls & glass
+  for (let y = 0; y < G; y++) {
+    for (let x = 0; x < G; x++) {
+      const tile = currentGrid[y * G + x];
+      if (tile === TILE_EMPTY) continue;
+      const cx = x * cell;
+      const cy = y * cell;
+
+      if (tile === TILE_OPAQUE) {
+        ctx.fillStyle = "#566075";
+        ctx.fillRect(cx + 0.5, cy + 0.5, cell - 1, cell - 1);
+      } else if (tile === TILE_GLASS_2WAY) {
+        ctx.fillStyle = "rgba(56, 232, 255, 0.26)";
+        ctx.fillRect(cx + 0.5, cy + 0.5, cell - 1, cell - 1);
+        ctx.strokeStyle = "rgba(56, 232, 255, 0.85)";
+        ctx.lineWidth = 1;
+        ctx.strokeRect(cx + 1, cy + 1, cell - 2, cell - 2);
+        // Diagonal shine
+        ctx.beginPath();
+        ctx.moveTo(cx + 3, cy + cell - 3);
+        ctx.lineTo(cx + cell - 3, cy + 3);
+        ctx.stroke();
+      } else if (tile >= TILE_ONEWAY_N) {
+        drawOneWayArrow(cx, cy, cell, tile);
+      }
+    }
+  }
+
+  // Highlight most recently placed wall during setup
+  if (currentFrame.last_placed) {
+    const [py, px] = currentFrame.last_placed;
+    ctx.strokeStyle = "#f5b942";
+    ctx.lineWidth = 2;
+    ctx.strokeRect(px * cell + 0.5, py * cell + 0.5, cell - 1, cell - 1);
+  }
+
+  // Draw agents
+  for (let a = 0; a < meta.n_agents; a++) {
+    const [ay, ax] = currentFrame.pos[a];
+    const isAtk = a < meta.n_attackers;
+
+    // Hide unseen enemies in Team POV (when not soloing an agent)
+    if (selectedAgent === null) {
+      if (pov === "atk" && !isAtk) {
+        let seen = false;
+        for (let i = 0; i < meta.n_attackers; i++) {
+          if (currentVis[i * stride + ay * G + ax]) { seen = true; break; }
+        }
+        if (!seen) continue;
+      }
+      if (pov === "def" && isAtk) {
+        let seen = false;
+        for (let i = meta.n_attackers; i < meta.n_agents; i++) {
+          if (currentVis[i * stride + ay * G + ax]) { seen = true; break; }
+        }
+        if (!seen) continue;
+      }
+    }
+
+    const cx = (ax + 0.5) * cell;
+    const cy = (ay + 0.5) * cell;
+    const r = cell * 0.42;
+    const angle = DIR_ANGLES[currentFrame.facing[a]];
+
+    // Selection ring
+    if (selectedAgent === a) {
+      ctx.beginPath();
+      ctx.arc(cx, cy, r + 3.5, 0, Math.PI * 2);
+      ctx.strokeStyle = "#fad755";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+
+    // Body
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, 0, Math.PI * 2);
+    ctx.fillStyle = isAtk ? "#4da3ff" : "#ff5c6c";
+    ctx.fill();
+    ctx.strokeStyle = "#0b0e14";
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+
+    // Facing pointer
+    ctx.beginPath();
+    ctx.moveTo(cx + Math.cos(angle) * (r * 1.15), cy + Math.sin(angle) * (r * 1.15));
+    ctx.lineTo(cx + Math.cos(angle + 2.3) * (r * 0.55), cy + Math.sin(angle + 2.3) * (r * 0.55));
+    ctx.lineTo(cx + Math.cos(angle - 2.3) * (r * 0.55), cy + Math.sin(angle - 2.3) * (r * 0.55));
+    ctx.closePath();
+    ctx.fillStyle = "#ffffff";
+    ctx.fill();
+  }
+}
+
+// Event bindings
+document.getElementById("btnAuto").onclick = () => setMode(true);
+document.getElementById("btnManual").onclick = () => setMode(false);
+
+document.getElementById("btnPrev").onclick = () => {
+  if (!currentFrame) return;
+  if (autoMode) setMode(false);
+  if (currentFrame.turn > 0) fetchTurn(currentFrame.turn - 1);
+};
+
+document.getElementById("btnNext").onclick = () => {
+  if (!currentFrame) return;
+  if (autoMode) setMode(false);
+  fetchTurn(currentFrame.turn + 1);
+};
+
+function goToInputTurn() {
+  const val = parseInt(document.getElementById("gotoInput").value, 10);
+  if (Number.isNaN(val) || val < 0) return;
+  if (autoMode) setMode(false);
+  fetchTurn(val);
+}
+document.getElementById("btnGoto").onclick = goToInputTurn;
+document.getElementById("btnSkipSetup").onclick = () => {
+  if (!meta) return;
+  if (autoMode) setMode(false);
+  fetchTurn(meta.setup_turns);
+};
+document.getElementById("gotoInput").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") goToInputTurn();
+});
+
+document.getElementById("povGod").onclick = () => setPov("god");
+document.getElementById("povAtk").onclick = () => setPov("atk");
+document.getElementById("povDef").onclick = () => setPov("def");
+document.getElementById("btnClearSel").onclick = () => {
+  selectedAgent = null;
+  updateSelectedInfo();
+  render();
+};
+
+document.getElementById("btnReset").onclick = () => {
+  const s = parseInt(document.getElementById("seedInput").value, 10);
+  const lim = parseInt(document.getElementById("limitInput").value, 10);
+  resetWorld(Number.isNaN(s) ? undefined : s, Number.isNaN(lim) ? undefined : lim);
+};
+document.getElementById("btnRandSeed").onclick = () => {
+  const s = Math.floor(Math.random() * 1_000_000);
+  const lim = parseInt(document.getElementById("limitInput").value, 10);
+  document.getElementById("seedInput").value = s;
+  resetWorld(s, Number.isNaN(lim) ? undefined : lim);
+};
+
+canvas.addEventListener("click", (e) => {
+  if (!meta || !currentFrame) return;
+  const rect = canvas.getBoundingClientRect();
+  const sx = ((e.clientX - rect.left) / rect.width) * meta.grid_size;
+  const sy = ((e.clientY - rect.top) / rect.height) * meta.grid_size;
+  let best = null;
+  let bestDist = 1.6;
+  for (let a = 0; a < meta.n_agents; a++) {
+    const [ay, ax] = currentFrame.pos[a];
+    const d = Math.hypot(ax + 0.5 - sx, ay + 0.5 - sy);
+    if (d < bestDist) {
+      bestDist = d;
+      best = a;
+    }
+  }
+  selectedAgent = best;
+  updateSelectedInfo();
+  render();
+});
+
+window.addEventListener("keydown", (e) => {
+  if (document.activeElement.tagName === "INPUT") return;
+  if (e.key === "ArrowLeft") {
+    e.preventDefault();
+    document.getElementById("btnPrev").click();
+  } else if (e.key === "ArrowRight" || e.key === " ") {
+    e.preventDefault();
+    document.getElementById("btnNext").click();
+  } else if (e.key.toLowerCase() === "a") {
+    setMode(!autoMode);
+  }
+});
+
+// Boot
+(async () => {
+  const res = await fetch("/api/state");
+  const data = await res.json();
+  meta = data;
+  document.getElementById("seedInput").value = meta.seed;
+  document.getElementById("limitInput").value = meta.max_turns;
+  applyFramePayload(data);
+  setMode(!currentFrame.done);
+})();
+</script>
+</body>
+</html>
