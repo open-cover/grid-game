@@ -1,8 +1,8 @@
 """Lightweight pure-JAX Conv-stem + Self-Attention policy for 3-phase VIP game.
 
 Architecture (30x30 grid):
-- 5x5 patchify stem: (30, 30, 12) -> (6, 6, D) = 36 spatial tokens
-- + 4 entity tokens for active team's dudes
+- 5x5 patchify stem: (30, 30, 17) -> (6, 6, D) = 36 spatial tokens
+- + 4 entity tokens for active team's dudes (10 features each)
 - + 1 context token (phase one-hot + remaining budgets + spawn progress + time frac)
 - = 41 tokens total -> Pre-LN Multi-Head Self-Attention + MLP Transformer block
 - 3 readout heads:
@@ -24,6 +24,8 @@ from config import (
     N_AGENTS,
     N_ACTIONS,
     ACTION_FIRE,
+    ATK_FIRE_COOLDOWN,
+    DEF_FIRE_COOLDOWN,
     N_WALL_TYPES,
     TEAM_DEFEND,
     VIP_INDEX,
@@ -33,6 +35,7 @@ from config import (
     TILE_ONEWAY_E,
     TILE_ONEWAY_S,
     TILE_ONEWAY_W,
+    PHASE_PLACE_VIP,
     PHASE_WALLS,
     PHASE_SPAWN_DEF,
     PHASE_PLAY,
@@ -47,14 +50,16 @@ from config import (
 from env import (
     EnvState,
     active_wall_bucket,
+    valid_vip_spawn_mask,
     valid_wall_cell_mask,
     valid_defender_spawn_mask,
 )
 
-OBS_CHANNELS = 13
+OBS_CHANNELS = 17  # 13 base channels + 4 live-only visible enemy facing channels (N/E/S/W)
 ENTITY_DIM = 10  # [y/H, x/W, one_hot(facing, 4), is_alive, is_vip, is_stunned, fire_cd_frac]
-CONTEXT_DIM = 8  # [one_hot(phase, 3), budget_frac(3), def_placed_frac, play_turn_frac]
+CONTEXT_DIM = 9  # [one_hot(phase, 4), budget_frac(3), def_placed_frac, play_turn_frac]
 NUM_PATCHES = (GRID_SIZE // PATCH_SIZE) ** 2  # 36
+_MAX_FIRE_CD = float(max(1, ATK_FIRE_COOLDOWN, DEF_FIRE_COOLDOWN))
 
 _YS = jnp.arange(GRID_SIZE)[:, None]
 _XS = jnp.arange(GRID_SIZE)[None, :]
@@ -105,8 +110,9 @@ def _layer_norm(x: jax.Array, eps: float = 1e-5) -> jax.Array:
 
 
 def build_active_team_obs(state: EnvState):
-    """Build spatial obs (30, 30, 12), entity features (4, 9), and context (1, 8)."""
+    """Build spatial obs (30, 30, 17), entity features (4, 10), and context (1, 9)."""
     is_setup = state.phase != PHASE_PLAY
+    is_place_vip = state.phase == PHASE_PLACE_VIP
     is_spawn = state.phase == PHASE_SPAWN_DEF
 
     start = state.active_team * N_ATTACKERS
@@ -122,6 +128,7 @@ def build_active_team_obs(state: EnvState):
 
     enemy_start = (1 - state.active_team) * N_ATTACKERS
     enemy_pos = jax.lax.dynamic_slice(state.pos, (enemy_start, 0), (N_ATTACKERS, 2))
+    enemy_facing = jax.lax.dynamic_slice(state.facing, (enemy_start,), (N_ATTACKERS,))
     enemy_alive = jax.lax.dynamic_slice(state.alive, (enemy_start,), (N_ATTACKERS,))
 
     team_vis = jnp.any(ally_vis, axis=0)  # (H, W) bool
@@ -168,10 +175,27 @@ def build_active_team_obs(state: EnvState):
         jnp.where(is_setup, jnp.zeros_like(def_vip_map), state.atk_vip_heat),
     )
 
+    # Live-only visible enemy facing (4 channels: N/E/S/W); not persisted in heatmap
+    enemy_live_vis = (
+        enemy_alive & team_vis[enemy_pos[:, 0], enemy_pos[:, 1]] & (~is_setup)
+    )
+    enemy_face_oh = (
+        jax.nn.one_hot(enemy_facing, 4, dtype=jnp.float32)
+        * enemy_live_vis.astype(jnp.float32)[:, None]
+    )
+    enemy_face_map = jnp.zeros((GRID_SIZE, GRID_SIZE, 4), dtype=jnp.float32)
+    enemy_face_map = enemy_face_map.at[enemy_pos[:, 0], enemy_pos[:, 1], :].max(
+        enemy_face_oh
+    )
+
     reach_ch = jnp.where(
-        is_spawn,
-        state.reachable.astype(jnp.float32),
-        jnp.zeros((GRID_SIZE, GRID_SIZE), dtype=jnp.float32),
+        is_place_vip,
+        valid_vip_spawn_mask(state).astype(jnp.float32),
+        jnp.where(
+            is_spawn,
+            state.reachable.astype(jnp.float32),
+            jnp.zeros((GRID_SIZE, GRID_SIZE), dtype=jnp.float32),
+        ),
     )
 
     spatial = jnp.stack(
@@ -189,6 +213,10 @@ def build_active_team_obs(state: EnvState):
             vip_map,
             _ATK_SPAWN_F32,
             reach_ch,
+            enemy_face_map[:, :, 0],
+            enemy_face_map[:, :, 1],
+            enemy_face_map[:, :, 2],
+            enemy_face_map[:, :, 3],
         ],
         axis=-1,
     )
@@ -202,12 +230,12 @@ def build_active_team_obs(state: EnvState):
             ally_alive.astype(jnp.float32)[:, None],
             ally_vip[:, None],
             (ally_stun > 0).astype(jnp.float32)[:, None],
-            (ally_cd > 0).astype(jnp.float32)[:, None],
+            (ally_cd.astype(jnp.float32) / _MAX_FIRE_CD)[:, None],
         ],
         axis=-1,
     )  # (4, 10)
 
-    phase_oh = jax.nn.one_hot(state.phase, 3, dtype=jnp.float32)
+    phase_oh = jax.nn.one_hot(state.phase, 4, dtype=jnp.float32)
     budget_frac = state.budget.astype(jnp.float32) / _BUDGET_NORM
     def_frac = jnp.array(
         [state.def_placed.astype(jnp.float32) / float(N_DEFENDERS)], dtype=jnp.float32
@@ -216,7 +244,7 @@ def build_active_team_obs(state: EnvState):
         [state.play_turn.astype(jnp.float32) / jnp.maximum(1.0, state.max_turns.astype(jnp.float32))],
         dtype=jnp.float32,
     )
-    context = jnp.concatenate([phase_oh, budget_frac, def_frac, time_frac])[None, :]  # (1, 8)
+    context = jnp.concatenate([phase_oh, budget_frac, def_frac, time_frac])[None, :]  # (1, 9)
     return spatial, entities, context
 
 
@@ -339,9 +367,12 @@ def sample_actions(
     wall_indices = top_cells.astype(jnp.int32) * N_WALL_TYPES + variants
     wall_actions = zeros.at[:WALLS_PER_SETUP_TURN].set(wall_indices)
 
-    # --- 3. PHASE_SPAWN_DEF action ---
+    # --- 3. PHASE_PLACE_VIP & PHASE_SPAWN_DEF action ---
     spawn_raw = _unpatchify(spat_out, params["spawn_head"], 4)  # (H, W, 4)
-    spawn_mask = valid_defender_spawn_mask(state)
+    is_place_vip = state.phase == PHASE_PLACE_VIP
+    spawn_mask = jnp.where(
+        is_place_vip, valid_vip_spawn_mask(state), valid_defender_spawn_mask(state)
+    )
     spawn_logits = jnp.where(spawn_mask[:, :, None], spawn_raw, -1e9)
     spawn_idx = jax.random.categorical(k_spawn, spawn_logits.reshape(-1)).astype(
         jnp.int32
@@ -351,5 +382,7 @@ def sample_actions(
     return jnp.where(
         state.phase == PHASE_WALLS,
         wall_actions,
-        jnp.where(state.phase == PHASE_SPAWN_DEF, spawn_actions, play_actions),
+        jnp.where(
+            is_place_vip | (state.phase == PHASE_SPAWN_DEF), spawn_actions, play_actions
+        ),
     )

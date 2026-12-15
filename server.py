@@ -21,12 +21,14 @@ import numpy as np
 from config import (
     GRID_SIZE,
     SPAWN_SIZE,
+    VIP_SPAWN_MIN_DIST,
     N_ATTACKERS,
     N_DEFENDERS,
     N_AGENTS,
     VIP_INDEX,
     FIRE_RANGE,
     N_WALL_TYPES,
+    PHASE_PLACE_VIP,
     PHASE_WALLS,
     PHASE_SPAWN_DEF,
     WALLS_PER_SETUP_TURN,
@@ -81,7 +83,7 @@ def _pack_frame(state, last_actions=None, prev_phase=None, prev_def_placed=None)
                 cell = idx // N_WALL_TYPES
                 placed.append([cell // GRID_SIZE, cell % GRID_SIZE, variant + 1])
             last_placed = placed
-        elif prev_phase == PHASE_SPAWN_DEF:
+        elif prev_phase in (PHASE_PLACE_VIP, PHASE_SPAWN_DEF):
             idx = int(acts_np[0])
             f = idx % 4
             cell = idx // 4
@@ -89,7 +91,7 @@ def _pack_frame(state, last_actions=None, prev_phase=None, prev_def_placed=None)
                 cell // GRID_SIZE,
                 cell % GRID_SIZE,
                 f,
-                prev_def_placed == 0,
+                prev_phase == PHASE_PLACE_VIP,
             ]
         else:
             last_actions_list = acts_np.tolist()
@@ -152,6 +154,7 @@ class GameSession:
             "seed": self.seed,
             "grid_size": GRID_SIZE,
             "spawn_size": SPAWN_SIZE,
+            "vip_spawn_min_dist": VIP_SPAWN_MIN_DIST,
             "n_attackers": N_ATTACKERS,
             "n_defenders": N_DEFENDERS,
             "n_agents": N_AGENTS,

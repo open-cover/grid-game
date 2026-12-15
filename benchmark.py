@@ -13,6 +13,7 @@ from config import (
     N_AGENTS,
     N_ACTIONS,
     N_WALL_TYPES,
+    PHASE_PLACE_VIP,
     PHASE_WALLS,
     PHASE_SPAWN_DEF,
     WALLS_PER_SETUP_TURN,
@@ -21,6 +22,7 @@ from env import (
     reset,
     step,
     active_wall_bucket,
+    valid_vip_spawn_mask,
     valid_wall_cell_mask,
     valid_defender_spawn_mask,
 )
@@ -52,8 +54,11 @@ def _random_actions(state, key):
         top_cells.astype(jnp.int32) * N_WALL_TYPES + variants
     )
 
-    # Random valid defender spawn
-    s_mask = valid_defender_spawn_mask(state).reshape(-1)
+    # Random valid VIP or defender spawn
+    is_place_vip = state.phase == PHASE_PLACE_VIP
+    s_mask = jnp.where(
+        is_place_vip, valid_vip_spawn_mask(state), valid_defender_spawn_mask(state)
+    ).reshape(-1)
     s_scores = jnp.where(s_mask, jax.random.uniform(k_spawn, s_mask.shape), -1.0)
     s_cell = jnp.argmax(s_scores).astype(jnp.int32)
     s_face = jax.random.randint(k_sface, (), 0, 4, dtype=jnp.int32)
@@ -62,7 +67,7 @@ def _random_actions(state, key):
     return jnp.where(
         state.phase == PHASE_WALLS,
         wall_acts,
-        jnp.where(state.phase == PHASE_SPAWN_DEF, spawn_acts, play_acts),
+        jnp.where(is_place_vip | (state.phase == PHASE_SPAWN_DEF), spawn_acts, play_acts),
     )
 
 

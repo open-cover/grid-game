@@ -3,7 +3,8 @@
 # Grid dimensions (fixed 30x30 for now)
 MAX_GRID_SIZE = 30
 GRID_SIZE = MAX_GRID_SIZE
-SPAWN_SIZE = 6  # Attackers spawn in [0:SPAWN_SIZE, 0:SPAWN_SIZE]
+SPAWN_SIZE = 6        # Attackers spawn in [0:SPAWN_SIZE, 0:SPAWN_SIZE]
+VIP_SPAWN_MIN_DIST = 8  # Min Chebyshev distance from attacker spawn box for VIP placement
 
 # Agents (4v4; Defender #0 / agent index 4 is the visible VIP)
 N_ATTACKERS = 4
@@ -30,6 +31,7 @@ N_ACTIONS = 9
 
 # Asymmetric combat parameters
 FIRE_RANGE = 3        # Cardinal ray length in cells (hits hallway from 2-deep alcove)
+ALLIES_BLOCK_FIRE = False  # If True, living teammates block shots (never friendly fire)
 ATK_FIRE_STUN = 0     # Attacker recovery turns after firing (stays mobile)
 DEF_FIRE_STUN = 1     # Defender guard recovery turns after firing (anti-camp / tradeable)
 ATK_FIRE_COOLDOWN = 1 # Attacker turns before firing again
@@ -48,9 +50,10 @@ N_TILE_TYPES = 7
 N_WALL_TYPES = N_TILE_TYPES - 1  # 6 placeable wall variants (tiles 1..6)
 
 # Episode phases
-PHASE_WALLS = 0      # Defenders place walls in batches of WALLS_PER_SETUP_TURN
-PHASE_SPAWN_DEF = 1  # Defenders place VIP + 3 guards on reachable cells outside spawn
-PHASE_PLAY = 2       # Alternating movement/rotation/strike turns
+PHASE_PLACE_VIP = 0  # Attack places the Defense VIP outside the spawn + buffer zone
+PHASE_WALLS = 1      # Defense places walls in batches of WALLS_PER_SETUP_TURN around the VIP
+PHASE_SPAWN_DEF = 2  # Defense places remaining guards on reachable cells outside spawn
+PHASE_PLAY = 3       # Alternating movement/rotation/fire turns
 
 # Winner codes
 WINNER_NONE = -1
@@ -65,7 +68,7 @@ BUDGET_ONEWAY = 24
 WALL_BUDGET = (BUDGET_OPAQUE, BUDGET_GLASS_2WAY, BUDGET_ONEWAY)
 TOTAL_WALL_BUDGET = BUDGET_OPAQUE + BUDGET_GLASS_2WAY + BUDGET_ONEWAY
 WALL_SETUP_TURNS = TOTAL_WALL_BUDGET // WALLS_PER_SETUP_TURN
-TOTAL_SETUP_TURNS = WALL_SETUP_TURNS + N_DEFENDERS
+TOTAL_SETUP_TURNS = 1 + WALL_SETUP_TURNS + (N_DEFENDERS - 1)  # 1 VIP + walls + guards
 
 # Reachability flood-fill iterations (covers winding mazes on 30x30)
 FLOOD_FILL_STEPS = 250
@@ -75,9 +78,8 @@ DEFAULT_MAX_TURNS = 300
 
 # Vision / LOS defaults (isolated in vision.py, easy to swap later)
 VISION_RADIUS = 10
-FOV_HALF_ANGLE_DEG = 25.0  # 50-degree total cone (tight tactical FOV)
+FOV_HALF_ANGLE_DEG = 18.0  # 36-degree total cone (tight tactical FOV; rewards movement)
 NUM_RAYS = 29
-RAY_STEP_SIZE = 0.5
 
 # Policy defaults (lightweight for laptop RAM; scale up on 4090)
 PATCH_SIZE = 5  # 30x30 -> 6x6 = 36 spatial tokens

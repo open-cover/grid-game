@@ -1,83 +1,61 @@
-# PLAN — Asymmetric Attack/Defense Grid Game for Pure-GPU (JAX) RL
+# DESIGN & PLAN — Asymmetric Attack/Defense Grid Game (Pure-JAX RL)
 
 ## Goal
-Quickly create an environment where competent agents emerge that are compelling to watch ("ant farm"), and where the strategy is actually interesting. Writing the rules and training harness is cheap, but the training run is not, so the design needs to be right before training.
-
-## Loose description (from the user)
-- An asymmetric 1v1 (team vs team), imperfect-information, 2D grid (cell) game.
-- Each team has a handful of actors ("dudes"). **Every actor on both sides acts every env step, simultaneously.**
-- **Attack/defense asymmetry:**
-  - Attack benefits from and makes use of **tactics** (combat, flanking).
-  - Defense is more **strategic**: information (concealment, bluffing) and planning.
-- **Defense's core gameplay:** placing artifacts on their side of the map, in particular **walls**. Some block vision both ways, and some are **one-way** (you can see through from one side only).
-- **Time limit:** forces attack to be aggressive, and rewards defense for wasting time with deception.
-- **Movement:** each step a dude either moves to an adjacent cell **or** turns. Dudes have an **orientation** that determines what is visible around them and what is hidden.
-- Dudes are **more vulnerable from directions they can't see.**
-- **Combat (tentative):** a dude can spend its step shooting a short ray (a few cells long) in the direction it's facing. If the ray hits an enemy who is **not looking at the shooter**, that enemy dies. Facing the attacker defends against the attack.
-- **Open question:** should shooting be committal? Options: you can't move afterward, and/or it makes a "sound" that reveals your direction or exact location, possibly from far away.
-- The user has more mechanics in mind that build on this core, but wants to settle the core and other aspects first.
-
-## Design suggestions raised so far (not yet decided)
-1. **Hidden objective:** defense secretly picks 1 real site out of K candidates (say 3). Attack wins by holding or touching it. Defense wins on timeout or by killing all attackers. This makes bluffing and decoys meaningful.
-2. **Setup phase:** defenders place walls from a budget (opaque, one-way, decoys) while attackers are frozen or blind. Built into the same env with a phase flag and a "place in front" action.
-3. **Simultaneous resolution order:** turns, then moves, then shots, judged on facing after the turn.
-4. **Head-on rule:** frontal hit = stun/knockback (preferred), or nothing, or both die on the same-step trade.
-5. **Shooting cost:** sound reveals the shooter's cell for 1–2 steps, plus a cooldown. Optional footstep noise, with standing still silent.
-6. **Vision:** a 90° or 180° cone, radius about 5–7, plus rear awareness of radius 1. Precomputed ray lookup tables. One-way walls stored as per-direction opacity bits.
-7. **Asymmetry levers:** more attackers than defenders (for example 5v3), no respawn.
-8. **RL:**
-   - Memory is required: GRU, or "last seen" maps in the observation.
-   - Shared team vision with a shared-weight policy per side.
-   - Two separate networks, with a pool of past opponent snapshots.
-   - Win/loss reward. Don't shape on distance to the objective.
-   - First run around 24×24, 3–5 agents per side, episodes of 150–250 steps.
-
-### Open questions
-- Hidden objective with decoys: yes or no?
-- Frontal hit outcome: stun, nothing, or trade?
-- Vision shared per team, or per dude?
+Build a fast, pure-JAX asymmetric grid environment where competent agents emerge that are **compelling to spectate ("ant farm")** and exhibit genuine tactics (flanking, room clearing, ambush) and strategy (architecture, concealment, misdirection). Writing rules is cheap; RL training runs are expensive—so core mechanics and degenerate-strategy risks need to be understood before committing to long runs.
 
 ---
 
-## Related work to research / steal from
+## Current Mechanics (Implemented)
 
-### Video games
-- **Rainbow Six Siege.** Closest overall match. Prep phase, reinforcing walls, choosing among several sites, drone scouting, attackers lose on time, destructible walls. Look up: soft vs hard walls, one-way mirrors (Mira's Black Mirror), the drone phase as a pure information phase.
-- **Counter-Strike / Valorant.** Two bomb sites force defenders to split and guess, fake pushes. Valorant: smokes, one-way smokes, recon reveals. Gunfire on the minimap ≈ shooting makes sound.
-- **Monaco / Invisible, Inc.** Grid stealth, vision cones, guards blind behind them. Invisible, Inc.: turn-based, cones, hidden info, a rising alarm level as time pressure.
-- **Commandos / Desperados / Shadow Tactics.** View cones drawn on the ground, attacks from behind, noise radii. A template for rendering.
-- **Door Kickers.** Top-down breaching with facing and FOV. Units facing away lose. A planning phase followed by execution.
-- **Teleglitch / Nuclear Throne / Hotline Miami.** Fog and LOS as the core feel. One-hit kills, enemies drawn by noise.
-- **Frozen Synapse.** Closest *mechanically*. Simultaneous-turn 1v1, a handful of units, lethal LOS combat, facing/aim matters. Look up "prime" mode and the light/dark variants.
-- **Spy Party.** Asymmetric 1v1 built entirely on bluffing. Good for deception design.
-- **Dead by Daylight / Evolve / Natural Selection.** How designers balanced asymmetric sides.
-- **Roguelikes with stealth (Cogmind, DCSS).** Grid shadowcasting, noise propagation. Look up "shadowcasting FOV."
+### Board & Teams
+- **Grid:** `30x30` (`config.py`). Attackers spawn in `[1:SPAWN_SIZE-1, 1:SPAWN_SIZE-1]` (`SPAWN_SIZE = 6`).
+- **Teams:** `4v4` (`N_ATTACKERS = 4`, `N_DEFENDERS = 4`). Defender #0 (`VIP_INDEX = 4`) is the **visible, unarmed VIP**; the other 3 defenders are armed **Guards**.
+- **Win conditions:**
+  - **Attack wins** by eliminating the VIP (or if Defense forfeits during wall setup by sealing off the VIP or leaving fewer than `N_DEFENDERS - 1` reachable guard cells).
+  - **Defense wins** if the VIP survives `max_turns` (`DEFAULT_MAX_TURNS = 300`, i.e., 150 turns per side) or all Attackers are eliminated.
 
-### Board / tabletop games
-- **Stratego.** Hidden identities and bluffing over where the key piece is. The hidden objective = "flag."
-- **Kriegspiel / Dark Chess.** Imperfect-information chess where you see only what your pieces see.
-- **Fury of Dracula / Scotland Yard / Letters from Whitechapel.** Hidden movement, hunting, partial reveals. Scotland Yard's periodic reveals ≈ gunfire sound.
-- **Battleship.** The degenerate case: hidden placement, then search.
-- **Space Hulk.** Facing matters, corridors, "blips" (unknown contacts that may be decoys), asymmetric, timer. Very close.
+### Episode Phases (4 Phases)
+0. **`PHASE_PLACE_VIP` (Attack, 1 turn):** Attack chooses the VIP's starting cell and facing outside the attacker spawn + `VIP_SPAWN_MIN_DIST` (`8` Chebyshev cells) buffer zone, ensuring room for walls between spawn and the VIP. Attack retains an initial `1.0` ping on `atk_vip_heat` at the VIP's starting cell when play begins.
+1. **`PHASE_WALLS` (Defense):** Defense places fixed per-type wall budgets in batches of `WALLS_PER_SETUP_TURN` (`4`): `180` opaque → `24` 2-way glass → `24` 1-way glass (4 orientations). Walls cannot be placed in attacker spawn or on the VIP's cell. Once budgets reach 0, a 4-neighbor flood-fill (`FLOOD_FILL_STEPS = 250`) checks reachability from attacker spawn; sealing off the VIP or leaving too few guard cells forfeits immediately.
+2. **`PHASE_SPAWN_DEF` (Defense, `N_DEFENDERS - 1` turns):** Defense places its remaining 3 guards (cell + facing) on distinct reachable empty cells outside attacker spawn.
+3. **`PHASE_PLAY` (Alternating team turns: Attack → Defense → ...):** Every living, unstunned agent on the active team acts simultaneously:
+   - `0..3`: Move N/E/S/W (keeps current facing).
+   - `4..7`: Rotate to face N/E/S/W.
+   - `8`: Fire along facing ray (range `FIRE_RANGE = 3`, blocked by any wall/glass, and optionally by living teammates via `ALLIES_BLOCK_FIRE = False`, never dealing friendly fire).
 
-### Real-world doctrine
-- **Defense in depth, kill zones, fatal funnels** (CQB / room clearing). Arranging terrain so attackers expose their backs and sides.
-- **Military deception:** dummy tanks, Operation Fortitude, Maskirovka. ≈ decoy sites.
-- **Castle design:** murder holes and arrow slits = one-way vision and fire.
+### Combat & Information
+- **Directional lethality:** Firing kills the VIP from any angle, and kills non-VIP enemies **only when they are not facing the shooter**. Head-on shots do nothing.
+- **Asymmetric fire costs:** Attackers have `ATK_FIRE_STUN = 0`, `ATK_FIRE_COOLDOWN = 1`. Defense Guards have `DEF_FIRE_STUN = 1`, `DEF_FIRE_COOLDOWN = 2` (anti-camp / tradeable). Firing stamps a `1.0` gunfire ping onto the opposing team's enemy heatmap.
+- **Breach / melee:** Attackers can step onto a living Defender's cell to kill them regardless of orientation (Defenders are blocked by living enemies).
+- **Vision (2D Grid DDA):** Branchless precomputed 4-connected DDA rays (`vision.py`, `VISION_RADIUS = 10`, `FOV_HALF_ANGLE_DEG = 18.0` → 36° cone, `NUM_RAYS = 29`) with exact-corner supercover so rays cannot leak diagonally across touching opaque walls.
+- **Observations (`policy.py`):** Shared team vision + permanent `atk_explored` terrain memory + decaying last-seen heatmaps (`HEATMAP_DECAY = 0.85`, cleared on live sight) + **4 live-only spatial channels for visible enemy facing (N/E/S/W)** (`OBS_CHANNELS = 17`).
 
-### RL / AI research
-- **OpenAI Hide-and-Seek (2019).** Hiders built forts from movable walls in a prep phase, and seekers learned counters (box surfing). Emergent autocurricula.
-- **DeepMind Capture the Flag (Quake III, "For the Win").** Population-based training, team play, partial observability.
-- **AlphaStar league training.** Handling self-play cycling with exploiters and a league of past snapshots.
-- **Neural MMO.** A many-agent grid world. Reference for rendering and scale.
-- **SMAC / SMACv2, JaxMARL.** MARL benchmarks. JaxMARL is the reference for pure-JAX multi-agent envs and training loops.
-- **Craftax / Jumanji / Pgx.** JAX env libraries. Pgx has imperfect-information games. Craftax shows a rich, fast grid env.
-- **Hanabi / poker (Libratus, ReBeL) / DeepNash (Stratego).** Imperfect-information game theory. DeepNash is especially relevant to bluffing.
-- **Emergent tool use / autocurricula papers.** Why asymmetric self-play produces a sequence of strategies worth watching.
+### Policy Architecture
+- Lightweight pure-JAX `5x5` patchify stem (`36` spatial tokens) + `4` active-team entity tokens (`10` features each, including fractional `fire_cd`) + `1` context token (`9` features: 4-phase one-hot, budget fracs, spawn progress, time frac) → Pre-LN Multi-Head Self-Attention + MLP → 3 readout heads (`action_head`, `wall_head`, `spawn_head`).
 
-### Top 5 to start with
-1. Rainbow Six Siege
-2. Frozen Synapse
-3. Space Hulk
-4. OpenAI Hide-and-Seek
-5. JaxMARL
+---
+
+## Caveats & Watch-Outs (Degenerate / Uncompelling Strategies)
+
+These are known failure modes and emergent exploits to watch for once RL training begins. They are split between **tunable parameters** (adjustable without retraining or with minor tweaks) and **structural design questions** (changes that alter rules/observations and require retraining).
+
+### Tunable Parameters / Easy Levers
+1. **Unwinnable snake-maze stall:** With `228` walls and `DEFAULT_MAX_TURNS = 300` (only `150` attacker moves), Defense can build a legal, reachable 200+ step boustrophedon corridor (`< FLOOD_FILL_STEPS = 250`) and win by timeout with zero combat. *Fix:* reduce wall budget and/or increase `max_turns`.
+2. **Spawn-choke / spawn-camping:** Defense can wall right up to `[0:6, 0:6]` and park guards immediately outside a single 1-wide exit, leaving 90% of the map unused. *Fix:* enforce a minimum distance from attacker spawn for guard spawns (and optionally a small wall buffer).
+3. **Forced 2-way glass dumping:** Because Defense must place all `24` two-way glass tiles, RL may dump unwanted glass in dead corners or behind opaque walls where it won't leak sightlines to Attack. *Fix:* tune budgets or allow early setup termination.
+4. **Setup batch size vs. throughput:** `WALLS_PER_SETUP_TURN = 4` was chosen for setup speed; switching to `1` wall per turn is cleaner architecturally but multiplies setup policy forward passes by 4×.
+5. **Single-file corridor stutter:** Same-team movement checks pre-move occupancy (`hits_existing`), so teammates cannot step into a cell an ally just vacated (halving squad speed in 1-wide corridors) and adjacent allies cannot swap. Removing same-team collision fixes this cleanly, but requires deciding how stacked units interact with combat (single-target vs. cleave) and viewer readability.
+
+### Structural Design Questions
+6. **"Zombie breach" (melee vs. gun balance + crab-walking):** Because head-on gunfire does nothing, Attacker melee insta-kills from any angle silently with no cooldown/stun, and movement preserves facing (full-speed strafing/backpedaling), Attackers can face a Guard to become gunshot-immune and march straight into them. *Possible remedies:* head-on stun/knockback instead of no-op, restricting/removing angle-free melee, or penalizing off-facing movement.
+7. **"Benny Hill" VIP kiting loop:** The VIP moves at the same speed as Attackers with full map knowledge and shared vision through glass, allowing Defense to build loops and kite indefinitely. Could still produce interesting emergent chases—worth observing in RL before constraining VIP mobility.
+8. **Alternating turns & tight FOV artifacts:** I-go-you-go turns allow unreactable corner-step melee kills (versus simultaneous resolution), and a 36° cone with zero 1-cell peripheral awareness makes units blind to adjacent enemies.
+9. **Offense placing the VIP (`PHASE_PLACE_VIP`):** Solves Defense parking the VIP in the far corner to burn time, and creates an interesting dynamic where Defense must wall off the direct route and potentially escort/evacuate the VIP into the outfield. Watch for the inverse degenerate case: Attack always placing the VIP right on the `VIP_SPAWN_MIN_DIST` boundary so every match collapses into the same mid-near band.
+10. **Asymmetric team sizes:** Currently `policy.py` assumes `N_ATTACKERS == N_DEFENDERS` in entity slicing; supporting asymmetric teams (e.g., 5v3) cleanly without JAX recompilation requires padding entity tokens to static `MAX_TEAM_SIZE`.
+
+---
+
+## Related Work & Inspiration
+- **Video games:** *Rainbow Six Siege* (prep phase, one-way mirrors, time pressure), *Frozen Synapse* (small-squad lethal LOS & facing), *Door Kickers* (CQB breaching & FOV), *Counter-Strike / Valorant* (site fakes, gunfire pings), *Invisible, Inc.* (grid stealth, cones, rising pressure).
+- **Board / tabletop:** *Space Hulk* (corridors, facing, asymmetric timer), *Stratego* (bluffing / hidden flag), *Scotland Yard* (periodic reveals ≈ gunfire pings).
+- **RL / AI:** *OpenAI Hide-and-Seek* (prep-phase fort building & emergent counters), *JaxMARL* (pure-JAX multi-agent envs), *AlphaStar* (league / snapshot pool to prevent self-play cycling), *DeepNash* (imperfect-information bluffing).

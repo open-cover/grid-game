@@ -270,9 +270,10 @@ const TILE_ONEWAY_E = 4;
 const TILE_ONEWAY_S = 5;
 const TILE_ONEWAY_W = 6;
 
-const PHASE_WALLS = 0;
-const PHASE_SPAWN_DEF = 1;
-const PHASE_PLAY = 2;
+const PHASE_PLACE_VIP = 0;
+const PHASE_WALLS = 1;
+const PHASE_SPAWN_DEF = 2;
+const PHASE_PLAY = 3;
 const ACTION_FIRE = 8;
 
 const DIR_NAMES = ["N", "E", "S", "W"];
@@ -353,10 +354,12 @@ function applyFramePayload(data) {
   }
 
   const phaseDetail = document.getElementById("phaseDetail");
-  if (currentFrame.phase === PHASE_WALLS) {
-    phaseDetail.textContent = `(walls ${currentFrame.turn}/${meta.wall_setup_turns})`;
+  if (currentFrame.phase === PHASE_PLACE_VIP) {
+    phaseDetail.textContent = `(atk places VIP)`;
+  } else if (currentFrame.phase === PHASE_WALLS) {
+    phaseDetail.textContent = `(walls ${Math.max(0, currentFrame.turn - 1)}/${meta.wall_setup_turns})`;
   } else if (currentFrame.phase === PHASE_SPAWN_DEF) {
-    phaseDetail.textContent = `(spawn ${currentFrame.def_placed}/${meta.n_defenders})`;
+    phaseDetail.textContent = `(guards ${currentFrame.def_placed - 1}/${meta.n_defenders - 1})`;
   } else {
     phaseDetail.textContent = `(play ${currentFrame.play_turn}/${meta.max_turns})`;
   }
@@ -367,7 +370,7 @@ function applyFramePayload(data) {
   let atkAlive = 0, defAlive = 0;
   for (let a = 0; a < meta.n_attackers; a++) if (currentFrame.alive[a]) atkAlive++;
   for (let a = meta.n_attackers; a < meta.n_agents; a++) if (currentFrame.alive[a]) defAlive++;
-  const vipState = currentFrame.phase === PHASE_WALLS
+  const vipState = currentFrame.phase === PHASE_PLACE_VIP
     ? "UNPLACED"
     : (currentFrame.alive[meta.vip_index] ? "VIP ALIVE" : "VIP DEAD");
   document.getElementById("rosterStat").textContent =
@@ -398,13 +401,14 @@ function applyFramePayload(data) {
       teamBadge.textContent = "DONE";
       teamBadge.className = "badge live";
     }
+  } else if (currentFrame.phase === PHASE_PLACE_VIP) {
+    teamBadge.textContent = "PLACE VIP (ATK)";
+    teamBadge.className = "badge atk";
   } else if (currentFrame.phase === PHASE_WALLS) {
     teamBadge.textContent = "WALLS (DEF)";
     teamBadge.className = "badge def";
   } else if (currentFrame.phase === PHASE_SPAWN_DEF) {
-    teamBadge.textContent = currentFrame.def_placed === 0
-      ? "SPAWN VIP"
-      : `SPAWN GUARD #${currentFrame.def_placed}`;
+    teamBadge.textContent = `SPAWN GUARD #${currentFrame.def_placed}`;
     teamBadge.className = "badge def";
   } else if (currentFrame.active_team === 0) {
     teamBadge.textContent = "ATTACKERS";
