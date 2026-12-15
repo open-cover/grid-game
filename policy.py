@@ -1,15 +1,15 @@
-"""Lightweight pure-JAX Conv-stem + Self-Attention policy with wall placement head.
+"""Lightweight pure-JAX Conv-stem + Self-Attention policy for 3-phase VIP game.
 
-Architecture:
-- 5x5 patchify conv stem: (50, 50, 10) -> (10, 10, D) = 100 spatial tokens
-- + 4 entity tokens for the active team's dudes
-- + 1 context token (phase + normalized remaining wall budget)
-- = 105 tokens total
-- 1 Multi-Head Self-Attention + MLP Transformer block
-- Movement head on the 4 entity tokens -> (4, 8) action logits (PHASE_PLAY)
-- Placement head on the 100 spatial tokens -> (50, 50, 6) masked wall logits (PHASE_SETUP)
-
-Pure JAX (no Flax/Optax dependency) to keep laptop RAM and startup minimal.
+Architecture (30x30 grid):
+- 5x5 patchify stem: (30, 30, 12) -> (6, 6, D) = 36 spatial tokens
+- + 4 entity tokens for active team's dudes
+- + 1 context token (phase one-hot + remaining budgets + spawn progress + time frac)
+- = 41 tokens total -> Pre-LN Multi-Head Self-Attention + MLP Transformer block
+- 3 readout heads:
+  1. action_head: 4 entity tokens -> (4, 9) play actions (move/rotate/strike)
+  2. wall_head: 36 spatial tokens -> (30, 30, 5) cell score + 1-way dir logits
+     (samples WALLS_PER_SETUP_TURN distinct cells via Gumbel-Top-K)
+  3. spawn_head: 36 spatial tokens -> (30, 30, 4) masked defender spawn (y, x, facing)
 """
 
 import math
@@ -20,16 +20,23 @@ from config import (
     GRID_SIZE,
     SPAWN_SIZE,
     N_ATTACKERS,
+    N_DEFENDERS,
     N_AGENTS,
     N_ACTIONS,
+    ACTION_FIRE,
     N_WALL_TYPES,
+    TEAM_DEFEND,
+    VIP_INDEX,
     TILE_OPAQUE,
     TILE_GLASS_2WAY,
     TILE_ONEWAY_N,
     TILE_ONEWAY_E,
     TILE_ONEWAY_S,
     TILE_ONEWAY_W,
-    PHASE_SETUP,
+    PHASE_WALLS,
+    PHASE_SPAWN_DEF,
+    PHASE_PLAY,
+    WALLS_PER_SETUP_TURN,
     BUDGET_OPAQUE,
     BUDGET_GLASS_2WAY,
     BUDGET_ONEWAY,
@@ -37,12 +44,17 @@ from config import (
     EMBED_DIM,
     NUM_HEADS,
 )
-from env import EnvState, valid_placement_mask
+from env import (
+    EnvState,
+    active_wall_bucket,
+    valid_wall_cell_mask,
+    valid_defender_spawn_mask,
+)
 
-OBS_CHANNELS = 10
-ENTITY_DIM = 6   # [y/H, x/W, one_hot(facing, 4)]
-CONTEXT_DIM = 4  # [is_setup, budget_opaque_frac, budget_glass2_frac, budget_oneway_frac]
-NUM_PATCHES = (GRID_SIZE // PATCH_SIZE) ** 2  # 100
+OBS_CHANNELS = 13
+ENTITY_DIM = 10  # [y/H, x/W, one_hot(facing, 4), is_alive, is_vip, is_stunned, fire_cd_frac]
+CONTEXT_DIM = 8  # [one_hot(phase, 3), budget_frac(3), def_placed_frac, play_turn_frac]
+NUM_PATCHES = (GRID_SIZE // PATCH_SIZE) ** 2  # 36
 
 _YS = jnp.arange(GRID_SIZE)[:, None]
 _XS = jnp.arange(GRID_SIZE)[None, :]
@@ -51,14 +63,16 @@ _BUDGET_NORM = jnp.array(
     [max(1, BUDGET_OPAQUE), max(1, BUDGET_GLASS_2WAY), max(1, BUDGET_ONEWAY)],
     dtype=jnp.float32,
 )
+_IS_VIP_ALL = (jnp.arange(N_AGENTS, dtype=jnp.int32) == VIP_INDEX).astype(jnp.float32)
 
 
 def init_policy_params(key: jax.Array) -> dict:
-    """Randomly initialize the Conv-stem + Attention policy and placement head."""
-    keys = jax.random.split(key, 12)
+    """Randomly initialize the Conv-stem + Attention policy and setup heads."""
+    keys = jax.random.split(key, 14)
     d = EMBED_DIM
     patch_in = PATCH_SIZE * PATCH_SIZE * OBS_CHANNELS
-    place_out = PATCH_SIZE * PATCH_SIZE * N_WALL_TYPES
+    wall_out = PATCH_SIZE * PATCH_SIZE * 5   # 1 cell score + 4 one-way dir logits
+    spawn_out = PATCH_SIZE * PATCH_SIZE * 4  # 4 facing directions per cell
 
     def linear(k, in_dim, out_dim, scale=None):
         s = (1.0 / math.sqrt(in_dim)) if scale is None else scale
@@ -77,10 +91,10 @@ def init_policy_params(key: jax.Array) -> dict:
         "attn_out": linear(keys[5], d, d),
         "mlp_1": linear(keys[6], d, 2 * d),
         "mlp_2": linear(keys[7], 2 * d, d),
-        # Standard RL small policy-head init (~0.01-0.05) so initial logits don't
-        # saturate softmax into deterministic stuck actions.
+        # Small RL policy-head init so initial distributions aren't saturated.
         "action_head": linear(keys[8], d, N_ACTIONS, scale=0.05),
-        "placement_head": linear(keys[9], d, place_out, scale=0.05),
+        "wall_head": linear(keys[9], d, wall_out, scale=0.05),
+        "spawn_head": linear(keys[10], d, spawn_out, scale=0.05),
     }
 
 
@@ -91,45 +105,79 @@ def _layer_norm(x: jax.Array, eps: float = 1e-5) -> jax.Array:
 
 
 def build_active_team_obs(state: EnvState):
-    """Build spatial obs (50, 50, 10), entity features (4, 6), and context (1, 4)."""
-    is_setup = state.phase == PHASE_SETUP
+    """Build spatial obs (30, 30, 12), entity features (4, 9), and context (1, 8)."""
+    is_setup = state.phase != PHASE_PLAY
+    is_spawn = state.phase == PHASE_SPAWN_DEF
 
-    # Slice active team indices: [0..3] for team 0, [4..7] for team 1
     start = state.active_team * N_ATTACKERS
     ally_pos = jax.lax.dynamic_slice(state.pos, (start, 0), (N_ATTACKERS, 2))
     ally_facing = jax.lax.dynamic_slice(state.facing, (start,), (N_ATTACKERS,))
+    ally_alive = jax.lax.dynamic_slice(state.alive, (start,), (N_ATTACKERS,))
+    ally_stun = jax.lax.dynamic_slice(state.stun, (start,), (N_ATTACKERS,))
+    ally_cd = jax.lax.dynamic_slice(state.fire_cd, (start,), (N_ATTACKERS,))
+    ally_vip = jax.lax.dynamic_slice(_IS_VIP_ALL, (start,), (N_ATTACKERS,))
     ally_vis = jax.lax.dynamic_slice(
         state.vis, (start, 0, 0), (N_ATTACKERS, GRID_SIZE, GRID_SIZE)
     )
 
     enemy_start = (1 - state.active_team) * N_ATTACKERS
     enemy_pos = jax.lax.dynamic_slice(state.pos, (enemy_start, 0), (N_ATTACKERS, 2))
+    enemy_alive = jax.lax.dynamic_slice(state.alive, (enemy_start,), (N_ATTACKERS,))
 
     team_vis = jnp.any(ally_vis, axis=0)  # (H, W) bool
-    # During setup, defenders see the full map layout (but not attacker positions)
     obs_mask = jnp.where(is_setup, jnp.ones_like(team_vis), team_vis)
+    # Permanent terrain memory: Defense always knows its own walls; Attack knows
+    # all cells ever seen by any attacker (cumulative shared fog-of-war).
+    terrain_known = jnp.where(
+        is_setup | (state.active_team == TEAM_DEFEND),
+        jnp.ones_like(team_vis),
+        state.atk_explored,
+    )
 
-    vis_opaque = obs_mask & (state.grid == TILE_OPAQUE)
-    vis_glass2 = obs_mask & (state.grid == TILE_GLASS_2WAY)
-    vis_ow_n = obs_mask & (state.grid == TILE_ONEWAY_N)
-    vis_ow_e = obs_mask & (state.grid == TILE_ONEWAY_E)
-    vis_ow_s = obs_mask & (state.grid == TILE_ONEWAY_S)
-    vis_ow_w = obs_mask & (state.grid == TILE_ONEWAY_W)
+    vis_opaque = terrain_known & (state.grid == TILE_OPAQUE)
+    vis_glass2 = terrain_known & (state.grid == TILE_GLASS_2WAY)
+    vis_ow_n = terrain_known & (state.grid == TILE_ONEWAY_N)
+    vis_ow_e = terrain_known & (state.grid == TILE_ONEWAY_E)
+    vis_ow_s = terrain_known & (state.grid == TILE_ONEWAY_S)
+    vis_ow_w = terrain_known & (state.grid == TILE_ONEWAY_W)
 
     ally_map = jnp.zeros((GRID_SIZE, GRID_SIZE), dtype=jnp.float32)
-    ally_map = ally_map.at[ally_pos[:, 0], ally_pos[:, 1]].set(1.0)
+    ally_map = ally_map.at[ally_pos[:, 0], ally_pos[:, 1]].max(
+        ally_alive.astype(jnp.float32)
+    )
 
-    enemy_map = jnp.zeros((GRID_SIZE, GRID_SIZE), dtype=jnp.float32)
-    enemy_map = enemy_map.at[enemy_pos[:, 0], enemy_pos[:, 1]].set(1.0)
+    # Fixed-size decaying last-seen heatmaps (1.0 = live sighting, <1.0 = recent ping)
     enemy_map = jnp.where(
         is_setup,
-        jnp.zeros_like(enemy_map),
-        enemy_map * team_vis.astype(jnp.float32),
+        jnp.zeros((GRID_SIZE, GRID_SIZE), dtype=jnp.float32),
+        jnp.where(
+            state.active_team == TEAM_DEFEND,
+            state.def_enemy_heat,
+            state.atk_enemy_heat,
+        ),
+    )
+
+    # Visible VIP channel: Defense always sees exact living VIP; Attack gets decaying VIP heatmap
+    vip_y, vip_x = state.pos[VIP_INDEX, 0], state.pos[VIP_INDEX, 1]
+    def_vip_map = jnp.zeros((GRID_SIZE, GRID_SIZE), dtype=jnp.float32).at[
+        vip_y, vip_x
+    ].set(state.alive[VIP_INDEX].astype(jnp.float32))
+    vip_map = jnp.where(
+        state.active_team == TEAM_DEFEND,
+        def_vip_map,
+        jnp.where(is_setup, jnp.zeros_like(def_vip_map), state.atk_vip_heat),
+    )
+
+    reach_ch = jnp.where(
+        is_spawn,
+        state.reachable.astype(jnp.float32),
+        jnp.zeros((GRID_SIZE, GRID_SIZE), dtype=jnp.float32),
     )
 
     spatial = jnp.stack(
         [
             obs_mask.astype(jnp.float32),
+            terrain_known.astype(jnp.float32),
             vis_opaque.astype(jnp.float32),
             vis_glass2.astype(jnp.float32),
             vis_ow_n.astype(jnp.float32),
@@ -138,19 +186,37 @@ def build_active_team_obs(state: EnvState):
             vis_ow_w.astype(jnp.float32),
             ally_map,
             enemy_map,
+            vip_map,
             _ATK_SPAWN_F32,
+            reach_ch,
         ],
         axis=-1,
     )
 
     facing_oh = jax.nn.one_hot(ally_facing, 4, dtype=jnp.float32)
     coords = ally_pos.astype(jnp.float32) / float(GRID_SIZE)
-    entities = jnp.concatenate([coords, facing_oh], axis=-1)  # (4, 6)
+    entities = jnp.concatenate(
+        [
+            coords,
+            facing_oh,
+            ally_alive.astype(jnp.float32)[:, None],
+            ally_vip[:, None],
+            (ally_stun > 0).astype(jnp.float32)[:, None],
+            (ally_cd > 0).astype(jnp.float32)[:, None],
+        ],
+        axis=-1,
+    )  # (4, 10)
 
+    phase_oh = jax.nn.one_hot(state.phase, 3, dtype=jnp.float32)
     budget_frac = state.budget.astype(jnp.float32) / _BUDGET_NORM
-    context = jnp.concatenate(
-        [jnp.array([is_setup.astype(jnp.float32)], dtype=jnp.float32), budget_frac]
-    )[None, :]  # (1, 4)
+    def_frac = jnp.array(
+        [state.def_placed.astype(jnp.float32) / float(N_DEFENDERS)], dtype=jnp.float32
+    )
+    time_frac = jnp.array(
+        [state.play_turn.astype(jnp.float32) / jnp.maximum(1.0, state.max_turns.astype(jnp.float32))],
+        dtype=jnp.float32,
+    )
+    context = jnp.concatenate([phase_oh, budget_frac, def_frac, time_frac])[None, :]  # (1, 8)
     return spatial, entities, context
 
 
@@ -158,7 +224,6 @@ def _forward_backbone(params: dict, state: EnvState):
     """Run shared Conv-stem + Transformer block; return (spatial_tokens, entity_tokens)."""
     spatial, entities, context = build_active_team_obs(state)
 
-    # 5x5 patchify: (50, 50, C) -> (10, 10, 5, 5, C) -> (100, 25*C)
     gh = GRID_SIZE // PATCH_SIZE
     patches = spatial.reshape(gh, PATCH_SIZE, gh, PATCH_SIZE, OBS_CHANNELS)
     patches = jnp.transpose(patches, (0, 2, 1, 3, 4)).reshape(NUM_PATCHES, -1)
@@ -172,7 +237,7 @@ def _forward_backbone(params: dict, state: EnvState):
     cp = params["context_proj"]
     context_token = context @ cp["w"] + cp["b"]
 
-    x = jnp.concatenate([spatial_tokens, entity_tokens, context_token], axis=0)  # (105, D)
+    x = jnp.concatenate([spatial_tokens, entity_tokens, context_token], axis=0)  # (41, D)
 
     # Pre-LN Multi-Head Self-Attention
     h = _layer_norm(x)
@@ -181,7 +246,7 @@ def _forward_backbone(params: dict, state: EnvState):
     n_tok = x.shape[0]
     head_dim = EMBED_DIM // NUM_HEADS
     qkv = qkv.reshape(n_tok, 3, NUM_HEADS, head_dim)
-    q = jnp.transpose(qkv[:, 0], (1, 0, 2))  # (H, T, Dh)
+    q = jnp.transpose(qkv[:, 0], (1, 0, 2))
     k = jnp.transpose(qkv[:, 1], (1, 0, 2))
     v = jnp.transpose(qkv[:, 2], (1, 0, 2))
 
@@ -203,57 +268,88 @@ def _forward_backbone(params: dict, state: EnvState):
     return spat_out, ent_out
 
 
-def _placement_logits_from_spatial(
-    params: dict, spat_out: jax.Array, state: EnvState
-) -> jax.Array:
-    """Decode (100, D) spatial tokens -> masked (H, W, N_WALL_TYPES) placement logits."""
+def _unpatchify(spat_out: jax.Array, head_params: dict, out_channels: int) -> jax.Array:
     gh = GRID_SIZE // PATCH_SIZE
-    ph = params["placement_head"]
-    raw = spat_out @ ph["w"] + ph["b"]  # (100, 25 * 6)
-    raw = raw.reshape(gh, gh, PATCH_SIZE, PATCH_SIZE, N_WALL_TYPES)
-    raw = jnp.transpose(raw, (0, 2, 1, 3, 4)).reshape(
-        GRID_SIZE, GRID_SIZE, N_WALL_TYPES
+    raw = spat_out @ head_params["w"] + head_params["b"]
+    raw = raw.reshape(gh, gh, PATCH_SIZE, PATCH_SIZE, out_channels)
+    return jnp.transpose(raw, (0, 2, 1, 3, 4)).reshape(
+        GRID_SIZE, GRID_SIZE, out_channels
     )
-    mask = valid_placement_mask(state)
-    return jnp.where(mask, raw, -1e9)
 
 
 def policy_logits(params: dict, state: EnvState) -> jax.Array:
-    """Compute (N_ATTACKERS, N_ACTIONS) movement/rotation logits for the active team."""
+    """Compute (N_ATTACKERS, N_ACTIONS) play-phase logits for the active team."""
     _, ent_out = _forward_backbone(params, state)
     ah = params["action_head"]
     return ent_out @ ah["w"] + ah["b"]
 
 
-def placement_logits(params: dict, state: EnvState) -> jax.Array:
-    """Compute masked (GRID_SIZE, GRID_SIZE, N_WALL_TYPES) wall placement logits."""
-    spat_out, _ = _forward_backbone(params, state)
-    return _placement_logits_from_spatial(params, spat_out, state)
-
-
 def sample_actions(
     params: dict, state: EnvState, key: jax.Array
 ) -> jax.Array:
-    """Sample full (N_AGENTS,) action vector for either setup or play phase."""
-    k_play, k_place = jax.random.split(key)
+    """Sample full (N_AGENTS,) action vector for PHASE_WALLS, PHASE_SPAWN_DEF, or PHASE_PLAY."""
+    k_play, k_wall, k_dir, k_spawn = jax.random.split(key, 4)
     spat_out, ent_out = _forward_backbone(params, state)
+    zeros = jnp.zeros((N_AGENTS,), dtype=jnp.int32)
 
-    # Play-phase actions for active team
+    # --- 1. PHASE_PLAY actions ---
     ah = params["action_head"]
-    active_logits = ent_out @ ah["w"] + ah["b"]  # (4, 8)
+    active_logits = ent_out @ ah["w"] + ah["b"]  # (4, 9)
+    start = state.active_team * N_ATTACKERS
+    ally_cd = jax.lax.dynamic_slice(state.fire_cd, (start,), (N_ATTACKERS,))
+    ally_vip = jax.lax.dynamic_slice(_IS_VIP_ALL, (start,), (N_ATTACKERS,)) > 0.5
+    cannot_fire = (ally_cd > 0) | ally_vip
+    active_logits = active_logits.at[:, ACTION_FIRE].set(
+        jnp.where(cannot_fire, -1e9, active_logits[:, ACTION_FIRE])
+    )
     play_keys = jax.random.split(k_play, N_ATTACKERS)
     active_actions = jax.vmap(jax.random.categorical)(play_keys, active_logits).astype(
         jnp.int32
     )
-    zeros = jnp.zeros((N_AGENTS,), dtype=jnp.int32)
-    start = state.active_team * N_ATTACKERS
     play_actions = jax.lax.dynamic_update_slice(zeros, active_actions, (start,))
 
-    # Setup-phase wall placement action (encoded in slot 0)
-    place_logits = _placement_logits_from_spatial(params, spat_out, state)
-    place_idx = jax.random.categorical(k_place, place_logits.reshape(-1)).astype(
+    # --- 2. PHASE_WALLS actions (Gumbel-Top-K distinct cells) ---
+    wall_raw = _unpatchify(spat_out, params["wall_head"], 5)  # (H, W, 5)
+    cell_logits = wall_raw[:, :, 0]  # (H, W)
+    dir_logits = wall_raw[:, :, 1:]  # (H, W, 4)
+
+    wall_mask = valid_wall_cell_mask(state)
+    u = jax.random.uniform(k_wall, (GRID_SIZE, GRID_SIZE), minval=1e-6, maxval=1.0 - 1e-6)
+    gumbel = -jnp.log(-jnp.log(u))
+    noisy_scores = jnp.where(wall_mask, cell_logits + gumbel, -1e9)
+    _, top_cells = jax.lax.top_k(noisy_scores.reshape(-1), WALLS_PER_SETUP_TURN)
+
+    # Sample 1-way orientation per chosen cell (only used when active bucket == 2)
+    flat_dir_logits = dir_logits.reshape(-1, 4)[top_cells]  # (K, 4)
+    dir_keys = jax.random.split(k_dir, WALLS_PER_SETUP_TURN)
+    chosen_dirs = jax.vmap(jax.random.categorical)(dir_keys, flat_dir_logits).astype(
         jnp.int32
     )
-    setup_actions = zeros.at[0].set(place_idx)
 
-    return jnp.where(state.phase == PHASE_SETUP, setup_actions, play_actions)
+    bucket = active_wall_bucket(state.budget)
+    variants = jnp.where(
+        bucket == 0,
+        jnp.zeros((WALLS_PER_SETUP_TURN,), dtype=jnp.int32),
+        jnp.where(
+            bucket == 1,
+            jnp.ones((WALLS_PER_SETUP_TURN,), dtype=jnp.int32),
+            2 + chosen_dirs,
+        ),
+    )
+    wall_indices = top_cells.astype(jnp.int32) * N_WALL_TYPES + variants
+    wall_actions = zeros.at[:WALLS_PER_SETUP_TURN].set(wall_indices)
+
+    # --- 3. PHASE_SPAWN_DEF action ---
+    spawn_raw = _unpatchify(spat_out, params["spawn_head"], 4)  # (H, W, 4)
+    spawn_mask = valid_defender_spawn_mask(state)
+    spawn_logits = jnp.where(spawn_mask[:, :, None], spawn_raw, -1e9)
+    spawn_idx = jax.random.categorical(k_spawn, spawn_logits.reshape(-1)).astype(
+        jnp.int32
+    )
+    spawn_actions = zeros.at[0].set(spawn_idx)
+
+    return jnp.where(
+        state.phase == PHASE_WALLS,
+        wall_actions,
+        jnp.where(state.phase == PHASE_SPAWN_DEF, spawn_actions, play_actions),
+    )

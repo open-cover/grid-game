@@ -109,7 +109,13 @@ def compute_agent_visibility(
 
 
 def compute_all_visibility(
-    grid: jax.Array, pos: jax.Array, facing: jax.Array
+    grid: jax.Array,
+    pos: jax.Array,
+    facing: jax.Array,
+    alive: jax.Array | None = None,
 ) -> jax.Array:
     """Compute (N_AGENTS, H, W) boolean visibility masks for all agents."""
-    return jax.vmap(compute_agent_visibility, in_axes=(None, 0, 0))(grid, pos, facing)
+    vis = jax.vmap(compute_agent_visibility, in_axes=(None, 0, 0))(grid, pos, facing)
+    if alive is not None:
+        vis = vis & alive[:, None, None]
+    return vis

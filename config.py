@@ -1,15 +1,17 @@
-"""Core configuration and constants for the 50x50 asymmetric grid skeleton."""
+"""Core configuration and constants for the 30x30 asymmetric VIP grid environment."""
 
-# Grid dimensions
-GRID_SIZE = 50
-SPAWN_SIZE = 10  # Attackers spawn in [0:SPAWN_SIZE, 0:SPAWN_SIZE]
+# Grid dimensions (fixed 30x30 for now)
+MAX_GRID_SIZE = 30
+GRID_SIZE = MAX_GRID_SIZE
+SPAWN_SIZE = 6  # Attackers spawn in [0:SPAWN_SIZE, 0:SPAWN_SIZE]
 
-# Agents
+# Agents (4v4; Defender #0 / agent index 4 is the visible VIP)
 N_ATTACKERS = 4
 N_DEFENDERS = 4
 N_AGENTS = N_ATTACKERS + N_DEFENDERS
 TEAM_ATTACK = 0
 TEAM_DEFEND = 1
+VIP_INDEX = N_ATTACKERS  # Agent index 4 (first defender)
 
 # Cardinal directions: N=0, E=1, S=2, W=3
 DIR_N = 0
@@ -19,8 +21,20 @@ DIR_W = 3
 DIR_DY = (-1, 0, 1, 0)
 DIR_DX = (0, 1, 0, -1)
 
-# Actions: 0..3 = move N/E/S/W (keeps facing), 4..7 = rotate to face N/E/S/W
-N_ACTIONS = 8
+# Play-phase actions:
+# 0..3 = move N/E/S/W (keeps facing)
+# 4..7 = rotate to face N/E/S/W
+# 8    = fire along facing ray (non-VIP only; lethal vs flanked enemy or VIP from any angle)
+ACTION_FIRE = 8
+N_ACTIONS = 9
+
+# Asymmetric combat parameters
+FIRE_RANGE = 3        # Cardinal ray length in cells (hits hallway from 2-deep alcove)
+ATK_FIRE_STUN = 0     # Attacker recovery turns after firing (stays mobile)
+DEF_FIRE_STUN = 1     # Defender guard recovery turns after firing (anti-camp / tradeable)
+ATK_FIRE_COOLDOWN = 1 # Attacker turns before firing again
+DEF_FIRE_COOLDOWN = 2 # Defender guard turns before firing again
+HEATMAP_DECAY = 0.85  # Per-turn decay for shared team last-seen enemy heatmaps
 
 # Block wall tile types (uint8)
 TILE_EMPTY = 0
@@ -34,18 +48,30 @@ N_TILE_TYPES = 7
 N_WALL_TYPES = N_TILE_TYPES - 1  # 6 placeable wall variants (tiles 1..6)
 
 # Episode phases
-PHASE_SETUP = 0  # Defenders place walls from fixed per-type budgets
-PHASE_PLAY = 1   # Alternating movement/rotation turns
+PHASE_WALLS = 0      # Defenders place walls in batches of WALLS_PER_SETUP_TURN
+PHASE_SPAWN_DEF = 1  # Defenders place VIP + 3 guards on reachable cells outside spawn
+PHASE_PLAY = 2       # Alternating movement/rotation/strike turns
 
-# Fixed per-type wall budgets placed by the defender network during setup
-BUDGET_OPAQUE = 120
-BUDGET_GLASS_2WAY = 25
-BUDGET_ONEWAY = 25
+# Winner codes
+WINNER_NONE = -1
+WINNER_ATTACK = 0
+WINNER_DEFEND = 1
+
+# Maze-scale per-type wall budgets (all multiples of WALLS_PER_SETUP_TURN)
+WALLS_PER_SETUP_TURN = 4
+BUDGET_OPAQUE = 180
+BUDGET_GLASS_2WAY = 24
+BUDGET_ONEWAY = 24
 WALL_BUDGET = (BUDGET_OPAQUE, BUDGET_GLASS_2WAY, BUDGET_ONEWAY)
 TOTAL_WALL_BUDGET = BUDGET_OPAQUE + BUDGET_GLASS_2WAY + BUDGET_ONEWAY
+WALL_SETUP_TURNS = TOTAL_WALL_BUDGET // WALLS_PER_SETUP_TURN
+TOTAL_SETUP_TURNS = WALL_SETUP_TURNS + N_DEFENDERS
+
+# Reachability flood-fill iterations (covers winding mazes on 30x30)
+FLOOD_FILL_STEPS = 250
 
 # Gameplay turn limit (stored in EnvState so it can be varied per episode)
-DEFAULT_MAX_TURNS = 200
+DEFAULT_MAX_TURNS = 300
 
 # Vision / LOS defaults (isolated in vision.py, easy to swap later)
 VISION_RADIUS = 10
@@ -54,6 +80,6 @@ NUM_RAYS = 29
 RAY_STEP_SIZE = 0.5
 
 # Policy defaults (lightweight for laptop RAM; scale up on 4090)
-PATCH_SIZE = 5  # 50x50 -> 10x10 = 100 spatial tokens
+PATCH_SIZE = 5  # 30x30 -> 6x6 = 36 spatial tokens
 EMBED_DIM = 32
 NUM_HEADS = 4

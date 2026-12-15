@@ -9,25 +9,67 @@ import time
 import jax
 import jax.numpy as jnp
 
-from config import PHASE_SETUP, N_AGENTS
-from env import reset, step, valid_placement_mask
+from config import (
+    N_AGENTS,
+    N_ACTIONS,
+    N_WALL_TYPES,
+    PHASE_WALLS,
+    PHASE_SPAWN_DEF,
+    WALLS_PER_SETUP_TURN,
+)
+from env import (
+    reset,
+    step,
+    active_wall_bucket,
+    valid_wall_cell_mask,
+    valid_defender_spawn_mask,
+)
 from policy import init_policy_params, sample_actions
 
 
 def _random_actions(state, key):
-    k_play, k_place = jax.random.split(key)
-    play_acts = jax.random.randint(k_play, (N_AGENTS,), 0, 8, dtype=jnp.int32)
-    mask = valid_placement_mask(state).reshape(-1)
-    scores = jnp.where(mask, jax.random.uniform(k_place, mask.shape), -1.0)
-    place_idx = jnp.argmax(scores).astype(jnp.int32)
-    setup_acts = jnp.zeros((N_AGENTS,), dtype=jnp.int32).at[0].set(place_idx)
-    return jnp.where(state.phase == PHASE_SETUP, setup_acts, play_acts)
+    k_play, k_wall, k_dir, k_spawn, k_sface = jax.random.split(key, 5)
+    zeros = jnp.zeros((N_AGENTS,), dtype=jnp.int32)
+
+    play_acts = jax.random.randint(k_play, (N_AGENTS,), 0, N_ACTIONS, dtype=jnp.int32)
+
+    # Random valid wall batch
+    w_mask = valid_wall_cell_mask(state).reshape(-1)
+    w_scores = jnp.where(w_mask, jax.random.uniform(k_wall, w_mask.shape), -1.0)
+    _, top_cells = jax.lax.top_k(w_scores, WALLS_PER_SETUP_TURN)
+    rand_dirs = jax.random.randint(k_dir, (WALLS_PER_SETUP_TURN,), 0, 4, dtype=jnp.int32)
+    bucket = active_wall_bucket(state.budget)
+    variants = jnp.where(
+        bucket == 0,
+        jnp.zeros((WALLS_PER_SETUP_TURN,), dtype=jnp.int32),
+        jnp.where(
+            bucket == 1,
+            jnp.ones((WALLS_PER_SETUP_TURN,), dtype=jnp.int32),
+            2 + rand_dirs,
+        ),
+    )
+    wall_acts = zeros.at[:WALLS_PER_SETUP_TURN].set(
+        top_cells.astype(jnp.int32) * N_WALL_TYPES + variants
+    )
+
+    # Random valid defender spawn
+    s_mask = valid_defender_spawn_mask(state).reshape(-1)
+    s_scores = jnp.where(s_mask, jax.random.uniform(k_spawn, s_mask.shape), -1.0)
+    s_cell = jnp.argmax(s_scores).astype(jnp.int32)
+    s_face = jax.random.randint(k_sface, (), 0, 4, dtype=jnp.int32)
+    spawn_acts = zeros.at[0].set(s_cell * 4 + s_face)
+
+    return jnp.where(
+        state.phase == PHASE_WALLS,
+        wall_acts,
+        jnp.where(state.phase == PHASE_SPAWN_DEF, spawn_acts, play_acts),
+    )
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--batch-size", type=int, default=16)
-    parser.add_argument("--steps", type=int, default=50)
+    parser.add_argument("--steps", type=int, default=80)
     args = parser.parse_args()
 
     B, T = args.batch_size, args.steps
@@ -41,7 +83,7 @@ def main():
     states = reset_vmap(jax.random.split(k_reset, B))
     jax.block_until_ready(states)
 
-    # 1. Env + LOS only (random uniform actions)
+    # 1. Env + LOS only (random valid actions across all 3 phases)
     @jax.jit
     def rollout_env_only(init_states, run_key):
         def body(carry, _):
@@ -55,7 +97,6 @@ def main():
         (final_st, _), _ = jax.lax.scan(body, (init_states, run_key), None, length=T)
         return final_st
 
-    # Warmup / compile
     t0 = time.perf_counter()
     out = rollout_env_only(states, k_run)
     jax.block_until_ready(out)

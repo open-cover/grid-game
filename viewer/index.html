@@ -165,7 +165,7 @@
   <aside class="sidebar">
     <div>
       <h1>JAX Grid Ant Farm</h1>
-      <div class="sub">50×50 block walls · alternating turns · on-the-fly LOS</div>
+      <div id="gridSub" class="sub">30×30 block walls · setup + play · on-the-fly LOS</div>
     </div>
 
     <div class="card">
@@ -198,6 +198,10 @@
         <span style="color:var(--muted);">Wall budget left:</span>
         <span id="budgetStat" style="font-variant-numeric:tabular-nums;">—</span>
       </div>
+      <div class="row-between stat" style="font-size:12px;">
+        <span style="color:var(--muted);">Roster:</span>
+        <span id="rosterStat" style="font-variant-numeric:tabular-nums;">—</span>
+      </div>
     </div>
 
     <div class="card">
@@ -221,9 +225,22 @@
       </div>
       <div class="row">
         <span class="hint" style="white-space:nowrap;">Time limit:</span>
-        <input id="limitInput" type="number" min="1" step="10" value="200" title="Max turns per round" />
+        <input id="limitInput" type="number" min="1" step="10" value="300" title="Max turns per round" />
         <button id="btnReset" class="primary" style="white-space:nowrap;">New Map</button>
       </div>
+    </div>
+
+    <div class="card">
+      <span class="card-title">Export Replay (GIF)</span>
+      <div class="row">
+        <input id="gifStart" type="number" min="0" step="1" value="0" title="Start turn" placeholder="Start" />
+        <span class="hint">to</span>
+        <input id="gifEnd" type="number" min="0" step="1" value="" title="End turn (blank = current max)" placeholder="Max" />
+        <input id="gifFps" type="number" min="1" max="60" step="1" value="15" title="Frames per second" style="width:62px; flex:none;" />
+        <span class="hint">fps</span>
+      </div>
+      <button id="btnExportGif" class="primary">Export GIF (Current POV)</button>
+      <div id="gifStatus" class="hint">Exports the selected turn range using your active POV/selection.</div>
     </div>
 
     <div class="card">
@@ -231,10 +248,12 @@
       <div class="legend">
         <div class="leg-item"><span class="swatch" style="background:#566075;"></span>Opaque wall</div>
         <div class="leg-item"><span class="swatch" style="background:rgba(56,232,255,0.35); border:1px solid #38e8ff;"></span>2-way glass</div>
-        <div class="leg-item"><span class="swatch" style="background:linear-gradient(90deg,#303746 50%,#38e8ff 50%);"></span>1-way glass (→)</div>
+        <div class="leg-item"><span class="swatch" style="background:linear-gradient(90deg,rgba(56,232,255,0.28) 70%,#38e8ff 70%);"></span>1-way glass</div>
         <div class="leg-item"><span class="swatch" style="background:rgba(77,163,255,0.18); border:1px dashed #4da3ff;"></span>Atk spawn</div>
         <div class="leg-item"><span class="swatch" style="background:#4da3ff; border-radius:50%;"></span>Attacker</div>
-        <div class="leg-item"><span class="swatch" style="background:#ff5c6c; border-radius:50%;"></span>Defender</div>
+        <div class="leg-item"><span class="swatch" style="background:#ff5c6c; border-radius:50%;"></span>Def Guard</div>
+        <div class="leg-item"><span class="swatch" style="background:#facc15; border-radius:50%; border:1px solid #fff;"></span>Def VIP</div>
+        <div class="leg-item"><span class="swatch" style="background:transparent; border:2px solid #38e8ff; border-radius:50%;"></span>Stunned</div>
       </div>
       <div class="hint">
         Shortcuts: <b>←</b> Prev · <b>→</b> / <b>Space</b> Next (Manual) · <b>A</b> Toggle Auto/Manual
@@ -251,12 +270,16 @@ const TILE_ONEWAY_E = 4;
 const TILE_ONEWAY_S = 5;
 const TILE_ONEWAY_W = 6;
 
-const PHASE_SETUP = 0;
-const PHASE_PLAY = 1;
+const PHASE_WALLS = 0;
+const PHASE_SPAWN_DEF = 1;
+const PHASE_PLAY = 2;
+const ACTION_FIRE = 8;
 
 const DIR_NAMES = ["N", "E", "S", "W"];
+const DIR_DY = [-1, 0, 1, 0];
+const DIR_DX = [0, 1, 0, -1];
 const DIR_ANGLES = [-Math.PI / 2, 0, Math.PI / 2, Math.PI];
-const ACTION_NAMES = ["Move N", "Move E", "Move S", "Move W", "Face N", "Face E", "Face S", "Face W"];
+const ACTION_NAMES = ["Move N", "Move E", "Move S", "Move W", "Face N", "Face E", "Face S", "Face W", "Fire"];
 
 const canvas = document.getElementById("board");
 const ctx = canvas.getContext("2d");
@@ -265,6 +288,7 @@ let meta = null;
 let currentFrame = null;
 let currentGrid = null; // Uint8Array(H * W)
 let currentVis = null; // Uint8Array(N_AGENTS * H * W)
+let currentAtkExplored = null; // Uint8Array(H * W)
 let maxTurn = 0;
 let autoMode = true;
 let inFlight = false;
@@ -320,6 +344,7 @@ function applyFramePayload(data) {
   currentFrame = data.frame;
   currentGrid = unpackGrid(currentFrame.grid_b64);
   currentVis = unpackVis(currentFrame.vis_b64, meta.n_agents, meta.grid_size);
+  currentAtkExplored = unpackVis(currentFrame.atk_explored_b64, 1, meta.grid_size);
 
   document.getElementById("turnNum").textContent = currentFrame.turn;
   document.getElementById("maxTurn").textContent = maxTurn;
@@ -328,14 +353,25 @@ function applyFramePayload(data) {
   }
 
   const phaseDetail = document.getElementById("phaseDetail");
-  if (currentFrame.phase === PHASE_SETUP) {
-    phaseDetail.textContent = `(setup ${currentFrame.turn}/${meta.setup_turns})`;
+  if (currentFrame.phase === PHASE_WALLS) {
+    phaseDetail.textContent = `(walls ${currentFrame.turn}/${meta.wall_setup_turns})`;
+  } else if (currentFrame.phase === PHASE_SPAWN_DEF) {
+    phaseDetail.textContent = `(spawn ${currentFrame.def_placed}/${meta.n_defenders})`;
   } else {
     phaseDetail.textContent = `(play ${currentFrame.play_turn}/${meta.max_turns})`;
   }
 
   const [bOp, bG2, bOw] = currentFrame.budget;
   document.getElementById("budgetStat").textContent = `${bOp} op · ${bG2} 2w · ${bOw} 1w`;
+
+  let atkAlive = 0, defAlive = 0;
+  for (let a = 0; a < meta.n_attackers; a++) if (currentFrame.alive[a]) atkAlive++;
+  for (let a = meta.n_attackers; a < meta.n_agents; a++) if (currentFrame.alive[a]) defAlive++;
+  const vipState = currentFrame.phase === PHASE_WALLS
+    ? "UNPLACED"
+    : (currentFrame.alive[meta.vip_index] ? "VIP ALIVE" : "VIP DEAD");
+  document.getElementById("rosterStat").textContent =
+    `Atk ${atkAlive}/${meta.n_attackers} · Def ${defAlive}/${meta.n_defenders} · ${vipState}`;
 
   const badge = document.getElementById("sourceBadge");
   if (currentFrame.done) {
@@ -352,10 +388,23 @@ function applyFramePayload(data) {
 
   const teamBadge = document.getElementById("teamBadge");
   if (currentFrame.done) {
-    teamBadge.textContent = "TIME UP";
-    teamBadge.className = "badge live";
-  } else if (currentFrame.phase === PHASE_SETUP) {
-    teamBadge.textContent = "SETUP (DEF)";
+    if (currentFrame.winner === 0) {
+      teamBadge.textContent = "ATTACK WINS";
+      teamBadge.className = "badge atk";
+    } else if (currentFrame.winner === 1) {
+      teamBadge.textContent = "DEFENSE WINS";
+      teamBadge.className = "badge def";
+    } else {
+      teamBadge.textContent = "DONE";
+      teamBadge.className = "badge live";
+    }
+  } else if (currentFrame.phase === PHASE_WALLS) {
+    teamBadge.textContent = "WALLS (DEF)";
+    teamBadge.className = "badge def";
+  } else if (currentFrame.phase === PHASE_SPAWN_DEF) {
+    teamBadge.textContent = currentFrame.def_placed === 0
+      ? "SPAWN VIP"
+      : `SPAWN GUARD #${currentFrame.def_placed}`;
     teamBadge.className = "badge def";
   } else if (currentFrame.active_team === 0) {
     teamBadge.textContent = "ATTACKERS";
@@ -368,7 +417,7 @@ function applyFramePayload(data) {
   document.getElementById("btnPrev").disabled = currentFrame.turn <= 0;
   document.getElementById("btnNext").disabled = currentFrame.done;
   document.getElementById("btnSkipSetup").disabled =
-    currentFrame.phase !== PHASE_SETUP || meta.setup_turns <= 0;
+    currentFrame.phase === PHASE_PLAY || currentFrame.done || meta.setup_turns <= 0;
   updateSelectedInfo();
   render();
 }
@@ -382,11 +431,16 @@ function updateSelectedInfo() {
     return;
   }
   const isAtk = selectedAgent < meta.n_attackers;
+  const isVip = selectedAgent === meta.vip_index;
+  const label = isAtk ? `Attacker #${selectedAgent}` : (isVip ? "Def VIP" : `Def Guard #${selectedAgent - meta.n_attackers}`);
   const [y, x] = currentFrame.pos[selectedAgent];
   const f = DIR_NAMES[currentFrame.facing[selectedAgent]];
+  const status = !currentFrame.alive[selectedAgent]
+    ? "DEAD"
+    : (currentFrame.stun[selectedAgent] > 0 ? `STUN(${currentFrame.stun[selectedAgent]})` : "OK");
   const lastAct = currentFrame.last_actions ? ACTION_NAMES[currentFrame.last_actions[selectedAgent]] : "—";
   el.innerHTML =
-    `<b>${isAtk ? "Attacker" : "Defender"} #${selectedAgent}</b> · ` +
+    `<b>${label}</b> [${status}] · ` +
     `pos (${y}, ${x}) · facing <b>${f}</b> · last: ${lastAct}`;
   btn.style.display = "block";
 }
@@ -446,45 +500,17 @@ async function pumpAuto() {
   }
 }
 
-function drawOneWayArrow(cx, cy, cell, tile) {
-  // Draw opaque backing on the blocking side, glowing cyan glass + tiny arrow pointing in see-through dir
-  ctx.fillStyle = "#2b3242";
+function drawOneWayGlass(cx, cy, cell, tile) {
+  // Full-cell regular glass tint + bright cyan strip only on the see-through side
+  ctx.fillStyle = "rgba(56, 232, 255, 0.28)";
   ctx.fillRect(cx, cy, cell, cell);
 
-  ctx.fillStyle = "rgba(56, 232, 255, 0.25)";
-  ctx.fillRect(cx + 1, cy + 1, cell - 2, cell - 2);
-
-  // Highlight see-through exit edge in bright cyan, blocking entry edge in dark slate
-  const t = Math.max(2, cell * 0.2);
+  const t = Math.max(2, cell * 0.22);
   ctx.fillStyle = "#38e8ff";
   if (tile === TILE_ONEWAY_N) ctx.fillRect(cx, cy, cell, t);
   if (tile === TILE_ONEWAY_S) ctx.fillRect(cx, cy + cell - t, cell, t);
   if (tile === TILE_ONEWAY_E) ctx.fillRect(cx + cell - t, cy, t, cell);
   if (tile === TILE_ONEWAY_W) ctx.fillRect(cx, cy, t, cell);
-
-  ctx.fillStyle = "#111520";
-  if (tile === TILE_ONEWAY_N) ctx.fillRect(cx, cy + cell - t, cell, t);
-  if (tile === TILE_ONEWAY_S) ctx.fillRect(cx, cy, cell, t);
-  if (tile === TILE_ONEWAY_E) ctx.fillRect(cx, cy, t, cell);
-  if (tile === TILE_ONEWAY_W) ctx.fillRect(cx + cell - t, cy, t, cell);
-
-  // Tiny center chevron in see-through direction
-  const mx = cx + cell / 2;
-  const my = cy + cell / 2;
-  const r = cell * 0.22;
-  ctx.strokeStyle = "#d9fbff";
-  ctx.lineWidth = 1.4;
-  ctx.beginPath();
-  if (tile === TILE_ONEWAY_N) {
-    ctx.moveTo(mx - r, my + r * 0.5); ctx.lineTo(mx, my - r * 0.6); ctx.lineTo(mx + r, my + r * 0.5);
-  } else if (tile === TILE_ONEWAY_S) {
-    ctx.moveTo(mx - r, my - r * 0.5); ctx.lineTo(mx, my + r * 0.6); ctx.lineTo(mx + r, my - r * 0.5);
-  } else if (tile === TILE_ONEWAY_E) {
-    ctx.moveTo(mx - r * 0.5, my - r); ctx.lineTo(mx + r * 0.6, my); ctx.lineTo(mx - r * 0.5, my + r);
-  } else if (tile === TILE_ONEWAY_W) {
-    ctx.moveTo(mx + r * 0.5, my - r); ctx.lineTo(mx - r * 0.6, my); ctx.lineTo(mx + r * 0.5, my + r);
-  }
-  ctx.stroke();
 }
 
 function render() {
@@ -555,10 +581,13 @@ function render() {
         }
       } else if (pov === "atk") {
         if (atkSee) {
-          ctx.fillStyle = "rgba(77, 163, 255, 0.20)";
+          ctx.fillStyle = "rgba(77, 163, 255, 0.22)";
+          ctx.fillRect(cx, cy, cell, cell);
+        } else if (currentAtkExplored && currentAtkExplored[idx]) {
+          ctx.fillStyle = "rgba(5, 7, 12, 0.42)";
           ctx.fillRect(cx, cy, cell, cell);
         } else {
-          ctx.fillStyle = "rgba(5, 7, 12, 0.68)";
+          ctx.fillStyle = "rgba(5, 7, 12, 0.82)";
           ctx.fillRect(cx, cy, cell, cell);
         }
       } else if (pov === "def") {
@@ -573,10 +602,13 @@ function render() {
     }
   }
 
-  // Draw walls & glass
+  // Draw walls & glass (in Atk POV, only show walls in cumulative explored fog)
+  const maskAtkWalls = selectedAgent === null && pov === "atk" && currentAtkExplored;
   for (let y = 0; y < G; y++) {
     for (let x = 0; x < G; x++) {
-      const tile = currentGrid[y * G + x];
+      const idx = y * G + x;
+      if (maskAtkWalls && !currentAtkExplored[idx]) continue;
+      const tile = currentGrid[idx];
       if (tile === TILE_EMPTY) continue;
       const cx = x * cell;
       const cy = y * cell;
@@ -585,34 +617,71 @@ function render() {
         ctx.fillStyle = "#566075";
         ctx.fillRect(cx + 0.5, cy + 0.5, cell - 1, cell - 1);
       } else if (tile === TILE_GLASS_2WAY) {
-        ctx.fillStyle = "rgba(56, 232, 255, 0.26)";
-        ctx.fillRect(cx + 0.5, cy + 0.5, cell - 1, cell - 1);
+        ctx.fillStyle = "rgba(56, 232, 255, 0.28)";
+        ctx.fillRect(cx, cy, cell, cell);
         ctx.strokeStyle = "rgba(56, 232, 255, 0.85)";
         ctx.lineWidth = 1;
-        ctx.strokeRect(cx + 1, cy + 1, cell - 2, cell - 2);
-        // Diagonal shine
-        ctx.beginPath();
-        ctx.moveTo(cx + 3, cy + cell - 3);
-        ctx.lineTo(cx + cell - 3, cy + 3);
-        ctx.stroke();
+        ctx.strokeRect(cx + 0.5, cy + 0.5, cell - 1, cell - 1);
       } else if (tile >= TILE_ONEWAY_N) {
-        drawOneWayArrow(cx, cy, cell, tile);
+        drawOneWayGlass(cx, cy, cell, tile);
       }
     }
   }
 
-  // Highlight most recently placed wall during setup
+  // Highlight most recently placed walls during setup
   if (currentFrame.last_placed) {
-    const [py, px] = currentFrame.last_placed;
     ctx.strokeStyle = "#f5b942";
     ctx.lineWidth = 2;
-    ctx.strokeRect(px * cell + 0.5, py * cell + 0.5, cell - 1, cell - 1);
+    for (const [py, px] of currentFrame.last_placed) {
+      ctx.strokeRect(px * cell + 0.5, py * cell + 0.5, cell - 1, cell - 1);
+    }
+  }
+  if (currentFrame.last_spawned) {
+    const [sy, sx, , isVip] = currentFrame.last_spawned;
+    ctx.strokeStyle = isVip ? "#facc15" : "#ff5c6c";
+    ctx.lineWidth = 2.5;
+    ctx.strokeRect(sx * cell + 0.5, sy * cell + 0.5, cell - 1, cell - 1);
+  }
+
+  // Draw gunfire rays from the previous play turn
+  if (currentFrame.last_actions && currentFrame.phase === PHASE_PLAY) {
+    const actingTeam = 1 - currentFrame.active_team;
+    const range = meta.fire_range || 3;
+    for (let a = 0; a < meta.n_agents; a++) {
+      const aTeam = a < meta.n_attackers ? 0 : 1;
+      if (aTeam !== actingTeam || !currentFrame.alive[a]) continue;
+      if (a === meta.vip_index) continue;
+      if (currentFrame.last_actions[a] !== ACTION_FIRE) continue;
+      const [ay, ax] = currentFrame.pos[a];
+      const f = currentFrame.facing[a];
+      let endY = ay, endX = ax;
+      for (let s = 1; s <= range; s++) {
+        const ny = ay + DIR_DY[f] * s;
+        const nx = ax + DIR_DX[f] * s;
+        if (ny < 0 || ny >= G || nx < 0 || nx >= G) break;
+        if (currentGrid[ny * G + nx] !== TILE_EMPTY) break;
+        endY = ny; endX = nx;
+      }
+      ctx.save();
+      ctx.strokeStyle = aTeam === 0 ? "rgba(77, 163, 255, 0.9)" : "rgba(255, 92, 108, 0.9)";
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo((ax + 0.5) * cell, (ay + 0.5) * cell);
+      ctx.lineTo((endX + 0.5) * cell, (endY + 0.5) * cell);
+      ctx.stroke();
+      ctx.restore();
+    }
   }
 
   // Draw agents
   for (let a = 0; a < meta.n_agents; a++) {
+    const isAlive = currentFrame.alive[a];
     const [ay, ax] = currentFrame.pos[a];
     const isAtk = a < meta.n_attackers;
+    const isVip = a === meta.vip_index;
+
+    // Skip unplaced defenders during setup
+    if (!isAlive && currentFrame.phase !== PHASE_PLAY) continue;
 
     // Hide unseen enemies in Team POV (when not soloing an agent)
     if (selectedAgent === null) {
@@ -634,22 +703,55 @@ function render() {
 
     const cx = (ax + 0.5) * cell;
     const cy = (ay + 0.5) * cell;
-    const r = cell * 0.42;
+    const r = cell * 0.40;
+
+    if (!isAlive) {
+      // Faint X marker for eliminated agents
+      ctx.save();
+      ctx.strokeStyle = isVip ? "rgba(250, 204, 21, 0.7)" : "rgba(255, 92, 108, 0.45)";
+      ctx.lineWidth = 2;
+      const d = r * 0.65;
+      ctx.beginPath();
+      ctx.moveTo(cx - d, cy - d); ctx.lineTo(cx + d, cy + d);
+      ctx.moveTo(cx + d, cy - d); ctx.lineTo(cx - d, cy + d);
+      ctx.stroke();
+      ctx.restore();
+      continue;
+    }
+
     const angle = DIR_ANGLES[currentFrame.facing[a]];
 
     // Selection ring
     if (selectedAgent === a) {
       ctx.beginPath();
-      ctx.arc(cx, cy, r + 3.5, 0, Math.PI * 2);
+      ctx.arc(cx, cy, r + 4, 0, Math.PI * 2);
       ctx.strokeStyle = "#fad755";
       ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+
+    // Stunned ring
+    if (currentFrame.stun[a] > 0) {
+      ctx.beginPath();
+      ctx.arc(cx, cy, r + 2.5, 0, Math.PI * 2);
+      ctx.strokeStyle = "#38e8ff";
+      ctx.lineWidth = 2.2;
+      ctx.stroke();
+    }
+
+    // VIP outer halo
+    if (isVip) {
+      ctx.beginPath();
+      ctx.arc(cx, cy, r + 2, 0, Math.PI * 2);
+      ctx.strokeStyle = "#ffffff";
+      ctx.lineWidth = 1.6;
       ctx.stroke();
     }
 
     // Body
     ctx.beginPath();
     ctx.arc(cx, cy, r, 0, Math.PI * 2);
-    ctx.fillStyle = isAtk ? "#4da3ff" : "#ff5c6c";
+    ctx.fillStyle = isAtk ? "#4da3ff" : (isVip ? "#facc15" : "#ff5c6c");
     ctx.fill();
     ctx.strokeStyle = "#0b0e14";
     ctx.lineWidth = 1.2;
@@ -661,7 +763,7 @@ function render() {
     ctx.lineTo(cx + Math.cos(angle + 2.3) * (r * 0.55), cy + Math.sin(angle + 2.3) * (r * 0.55));
     ctx.lineTo(cx + Math.cos(angle - 2.3) * (r * 0.55), cy + Math.sin(angle - 2.3) * (r * 0.55));
     ctx.closePath();
-    ctx.fillStyle = "#ffffff";
+    ctx.fillStyle = isVip ? "#111520" : "#ffffff";
     ctx.fill();
   }
 }
@@ -719,6 +821,74 @@ document.getElementById("btnRandSeed").onclick = () => {
   resetWorld(s, Number.isNaN(lim) ? undefined : lim);
 };
 
+async function exportGif() {
+  if (!meta || !currentFrame) return;
+  const btn = document.getElementById("btnExportGif");
+  const status = document.getElementById("gifStatus");
+  const wasAuto = autoMode;
+  if (autoMode) setMode(false);
+  while (inFlight) await new Promise(r => setTimeout(r, 15));
+
+  const savedTurn = currentFrame.turn;
+  const startInput = parseInt(document.getElementById("gifStart").value, 10);
+  const endInput = parseInt(document.getElementById("gifEnd").value, 10);
+  const fpsInput = parseInt(document.getElementById("gifFps").value, 10);
+
+  const startT = Number.isNaN(startInput) ? 0 : Math.max(0, startInput);
+  const endT = Number.isNaN(endInput) ? maxTurn : Math.max(startT, endInput);
+  const fps = Number.isNaN(fpsInput) ? 15 : Math.max(1, Math.min(60, fpsInput));
+
+  btn.disabled = true;
+  inFlight = true;
+  try {
+    const blobs = [];
+    const total = endT - startT + 1;
+    for (let t = startT; t <= endT; t++) {
+      status.textContent = `Rendering frame ${t - startT + 1} / ${total}...`;
+      const res = await fetch(`/api/turn?t=${t}`);
+      if (!res.ok) throw new Error(`Failed to fetch turn ${t}`);
+      const data = await res.json();
+      applyFramePayload(data);
+      const blob = await new Promise(resolve => canvas.toBlob(resolve, "image/png"));
+      if (blob) blobs.push(blob);
+      if (data.frame.done && t < endT) break;
+    }
+
+    status.textContent = `Encoding ${blobs.length} frames to GIF...`;
+    const payload = new Blob(blobs, { type: "application/octet-stream" });
+    const expRes = await fetch(`/api/export_gif?fps=${fps}&width=600`, {
+      method: "POST",
+      body: payload,
+    });
+    if (!expRes.ok) {
+      const errTxt = await expRes.text();
+      throw new Error(errTxt || `HTTP ${expRes.status}`);
+    }
+    const gifBlob = await expRes.blob();
+    const url = URL.createObjectURL(gifBlob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `grid_seed${meta.seed}_${pov}_t${startT}-${currentFrame.turn}.gif`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    const kb = (gifBlob.size / 1024).toFixed(0);
+    status.textContent = `Exported ${blobs.length} frames (${kb} KB) at ${fps} fps.`;
+
+    // Restore previous turn view
+    const restoreRes = await fetch(`/api/turn?t=${savedTurn}`);
+    if (restoreRes.ok) applyFramePayload(await restoreRes.json());
+  } catch (err) {
+    status.textContent = `Export failed: ${err.message}`;
+  } finally {
+    inFlight = false;
+    btn.disabled = false;
+    if (wasAuto && !currentFrame.done) setMode(true);
+  }
+}
+document.getElementById("btnExportGif").onclick = exportGif;
+
 canvas.addEventListener("click", (e) => {
   if (!meta || !currentFrame) return;
   const rect = canvas.getBoundingClientRect();
@@ -757,6 +927,8 @@ window.addEventListener("keydown", (e) => {
   const res = await fetch("/api/state");
   const data = await res.json();
   meta = data;
+  document.getElementById("gridSub").textContent =
+    `${meta.grid_size}×${meta.grid_size} block walls · setup + play · on-the-fly LOS`;
   document.getElementById("seedInput").value = meta.seed;
   document.getElementById("limitInput").value = meta.max_turns;
   applyFramePayload(data);
