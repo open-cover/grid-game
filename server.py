@@ -7,8 +7,11 @@
 
 import argparse
 import base64
+import glob
 import json
 import os
+import pickle
+import re
 import subprocess
 import threading
 import time
@@ -38,7 +41,7 @@ from config import (
     DEFAULT_MAX_TURNS,
 )
 from env import reset as env_reset, step as env_step
-from policy import init_policy_params, sample_actions
+from policy import NET_SIZES, NetConfig, init_policy_params, sample_actions
 
 VIEWER_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "viewer", "index.html")
 MAX_JUMP_STEPS = 2000
@@ -49,11 +52,26 @@ def _jit_reset(key, max_turns):
     return env_reset(key, max_turns=max_turns)
 
 
-@jax.jit
-def _jit_step_policy(state, params, key):
-    actions = sample_actions(params, state, key)
-    next_state = env_step(state, actions)
-    return next_state, actions
+def _make_jit_step_policy(net_cfg: NetConfig):
+    @jax.jit
+    def _jit_step_policy(state, params, key):
+        actions = sample_actions(params, state, key, cfg=net_cfg)
+        next_state = env_step(state, actions)
+        return next_state, actions
+
+    return _jit_step_policy
+
+
+def _pack_bits(arr) -> str:
+    b = np.asarray(jax.device_get(arr), dtype=np.bool_)
+    packed = np.packbits(b.reshape(-1), bitorder="little")
+    return base64.b64encode(packed.tobytes()).decode("ascii")
+
+
+def _pack_u8_unit(arr) -> str:
+    f = np.asarray(jax.device_get(arr), dtype=np.float32)
+    u8 = np.rint(np.clip(f, 0.0, 1.0) * 255.0).astype(np.uint8)
+    return base64.b64encode(u8.tobytes()).decode("ascii")
 
 
 def _pack_frame(state, last_actions=None, prev_phase=None, prev_def_placed=None) -> dict:
@@ -64,12 +82,14 @@ def _pack_frame(state, last_actions=None, prev_phase=None, prev_def_placed=None)
     budget = np.asarray(jax.device_get(state.budget), dtype=np.int32).tolist()
     grid_u8 = np.asarray(jax.device_get(state.grid), dtype=np.uint8)
     grid_b64 = base64.b64encode(grid_u8.tobytes()).decode("ascii")
-    vis_bool = np.asarray(jax.device_get(state.vis), dtype=np.bool_)
-    vis_packed = np.packbits(vis_bool.reshape(-1), bitorder="little")
-    vis_b64 = base64.b64encode(vis_packed.tobytes()).decode("ascii")
-    exp_bool = np.asarray(jax.device_get(state.atk_explored), dtype=np.bool_)
-    exp_packed = np.packbits(exp_bool.reshape(-1), bitorder="little")
-    atk_explored_b64 = base64.b64encode(exp_packed.tobytes()).decode("ascii")
+    vis_b64 = _pack_bits(state.vis)
+    atk_explored_b64 = _pack_bits(state.atk_explored)
+    atk_vip_possible_b64 = _pack_bits(state.atk_vip_possible)
+    atk_vis_recency_b64 = _pack_u8_unit(state.atk_vis_recency)
+    def_vis_recency_b64 = _pack_u8_unit(state.def_vis_recency)
+    atk_enemy_heat_b64 = _pack_u8_unit(state.atk_enemy_heat)
+    atk_vip_heat_b64 = _pack_u8_unit(state.atk_vip_heat)
+    def_enemy_heat_b64 = _pack_u8_unit(state.def_enemy_heat)
 
     last_placed = None
     last_spawned = None
@@ -115,14 +135,55 @@ def _pack_frame(state, last_actions=None, prev_phase=None, prev_def_placed=None)
         "grid_b64": grid_b64,
         "vis_b64": vis_b64,
         "atk_explored_b64": atk_explored_b64,
+        "atk_vip_possible_b64": atk_vip_possible_b64,
+        "atk_vis_recency_b64": atk_vis_recency_b64,
+        "def_vis_recency_b64": def_vis_recency_b64,
+        "atk_enemy_heat_b64": atk_enemy_heat_b64,
+        "atk_vip_heat_b64": atk_vip_heat_b64,
+        "def_enemy_heat_b64": def_enemy_heat_b64,
     }
 
 
+def _latest_checkpoint(watch_dir: str) -> str:
+    if not watch_dir or not os.path.isdir(watch_dir):
+        return ""
+    paths = glob.glob(os.path.join(watch_dir, "ckpt*.pkl"))
+    if not paths:
+        return ""
+
+    def _ckpt_num(p: str) -> int:
+        m = re.search(r"ckpt(\d+)\.pkl$", os.path.basename(p))
+        return int(m.group(1)) if m else -1
+
+    return max(paths, key=lambda p: (_ckpt_num(p), os.path.getmtime(p)))
+
+
 class GameSession:
-    def __init__(self, seed: int = 0, max_turns: int = DEFAULT_MAX_TURNS):
+    def __init__(
+        self,
+        seed: int = 0,
+        max_turns: int = DEFAULT_MAX_TURNS,
+        checkpoint: str = "",
+        watch_dir: str = "",
+        weights: str = "ema",
+    ):
         self.lock = threading.Lock()
         self.seed = seed
         self.max_turns = max(1, int(max_turns))
+        self.checkpoint = checkpoint
+        self.watch_dir = watch_dir
+        self.weights = weights
+        self.loaded_path = ""
+        self.loaded_mtime = 0.0
+        self.loaded_iter = None
+        self.loaded_params = None
+        self.net_cfg = NET_SIZES["tiny"]
+        self._jit_step_policy = None
+        init_ckpt = checkpoint or _latest_checkpoint(watch_dir)
+        if init_ckpt:
+            self._load_ckpt(init_ckpt)
+        else:
+            self._jit_step_policy = _make_jit_step_policy(self.net_cfg)
         self.params = None
         self.state = None
         self.rng_key = None
@@ -130,14 +191,53 @@ class GameSession:
         self.history: list[dict] = []
         self.reset(seed, self.max_turns)
 
+    def _load_ckpt(self, path: str) -> bool:
+        try:
+            mtime = os.path.getmtime(path)
+            if path == self.loaded_path and mtime == self.loaded_mtime:
+                return False
+            with open(path, "rb") as f:
+                ck = pickle.load(f)
+        except Exception as exc:
+            print(f"Warning: could not load {path}: {exc}", flush=True)
+            return False
+        nc = dict(ck["net_config"])
+        nc["use_bf16"] = nc.get("use_bf16", False) and (jax.default_backend() == "gpu")
+        new_cfg = NetConfig(**nc)
+        key_name = "ema_params" if (self.weights == "ema" and "ema_params" in ck) else "params"
+        self.loaded_params = jax.device_put(ck[key_name])
+        self.loaded_path = path
+        self.loaded_mtime = mtime
+        self.loaded_iter = ck.get("it", None)
+        if self._jit_step_policy is None or new_cfg != self.net_cfg:
+            self.net_cfg = new_cfg
+            self._jit_step_policy = _make_jit_step_policy(self.net_cfg)
+        print(
+            f"Loaded checkpoint {path} ({key_name}, iter={self.loaded_iter}, "
+            f"embed_dim={self.net_cfg.embed_dim}, layers={self.net_cfg.num_layers})",
+            flush=True,
+        )
+        return True
+
+    def _maybe_reload_latest(self):
+        if self.watch_dir:
+            latest = _latest_checkpoint(self.watch_dir)
+            if latest:
+                self._load_ckpt(latest)
+
     def reset(self, seed: int, max_turns: int | None = None) -> dict:
         with self.lock:
+            self._maybe_reload_latest()
             self.seed = int(seed)
             if max_turns is not None:
                 self.max_turns = max(1, int(max_turns))
             key = jax.random.PRNGKey(self.seed)
             k_env, k_pol, k_run = jax.random.split(key, 3)
-            self.params = init_policy_params(k_pol)
+            self.params = (
+                self.loaded_params
+                if self.loaded_params is not None
+                else init_policy_params(k_pol, self.net_cfg)
+            )
             self.state = _jit_reset(k_env, self.max_turns)
             self.rng_key = k_run
             frame0 = _pack_frame(self.state, last_actions=None)
@@ -165,6 +265,8 @@ class GameSession:
             "initial_budget": list(WALL_BUDGET),
             "max_turns": self.max_turns,
             "max_turn": len(self.history) - 1,
+            "checkpoint": os.path.basename(self.loaded_path) if self.loaded_path else "",
+            "checkpoint_iter": self.loaded_iter,
             "from_history": from_history,
             "frame": frame,
         }
@@ -189,7 +291,7 @@ class GameSession:
                 prev_phase = int(self.state.phase)
                 prev_def_placed = int(self.state.def_placed)
                 self.rng_key, k_step = jax.random.split(self.rng_key)
-                self.state, acts = _jit_step_policy(self.state, self.params, k_step)
+                self.state, acts = self._jit_step_policy(self.state, self.params, k_step)
                 frame = _pack_frame(
                     self.state,
                     last_actions=jax.device_get(acts),
@@ -204,6 +306,38 @@ class GameSession:
                 "max_turns": self.max_turns,
                 "from_history": False,
                 "frame": self.history[new_latest],
+            }
+
+    def get_turns_batch(self, start: int, count: int = 32) -> dict:
+        with self.lock:
+            total_limit = self.setup_turns + self.max_turns
+            start = max(0, min(int(start), total_limit))
+            count = max(1, min(int(count), 64))
+            target = min(start + count - 1, total_limit)
+            latest = len(self.history) - 1
+            if target > latest:
+                steps_needed = min(target - latest, MAX_JUMP_STEPS)
+                for _ in range(steps_needed):
+                    if bool(self.state.done):
+                        break
+                    prev_phase = int(self.state.phase)
+                    prev_def_placed = int(self.state.def_placed)
+                    self.rng_key, k_step = jax.random.split(self.rng_key)
+                    self.state, acts = self._jit_step_policy(self.state, self.params, k_step)
+                    frame = _pack_frame(
+                        self.state,
+                        last_actions=jax.device_get(acts),
+                        prev_phase=prev_phase,
+                        prev_def_placed=prev_def_placed,
+                    )
+                    self.history.append(frame)
+            new_latest = len(self.history) - 1
+            end = min(start + count, new_latest + 1)
+            return {
+                "max_turn": new_latest,
+                "max_turns": self.max_turns,
+                "start": start,
+                "frames": self.history[start:end],
             }
 
 
@@ -245,6 +379,17 @@ def make_handler(session: GameSession):
                     self._send_json({"error": "invalid turn"}, status=400)
                     return
                 self._send_json(session.get_turn(t))
+                return
+
+            if parsed.path == "/api/turns":
+                qs = parse_qs(parsed.query)
+                try:
+                    start = int(qs.get("start", ["0"])[0])
+                    count = int(qs.get("count", ["32"])[0])
+                except ValueError:
+                    self._send_json({"error": "invalid params"}, status=400)
+                    return
+                self._send_json(session.get_turns_batch(start, count))
                 return
 
             self.send_error(404)
@@ -338,11 +483,20 @@ def main():
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-turns", type=int, default=DEFAULT_MAX_TURNS)
+    parser.add_argument("--checkpoint", default="", help="Path to trained ckpt*.pkl")
+    parser.add_argument("--watch-dir", default="", help="Run dir to auto-reload latest ckpt*.pkl on reset")
+    parser.add_argument("--weights", default="ema", choices=["ema", "params"])
     args = parser.parse_args()
 
-    print(f"Warming up JAX JIT (devices: {jax.devices()})...")
+    print(f"Warming up JAX JIT (devices: {jax.devices()})...", flush=True)
     t0 = time.perf_counter()
-    session = GameSession(seed=args.seed, max_turns=args.max_turns)
+    session = GameSession(
+        seed=args.seed,
+        max_turns=args.max_turns,
+        checkpoint=args.checkpoint,
+        watch_dir=args.watch_dir,
+        weights=args.weights,
+    )
     session.get_turn(1)
     session.reset(args.seed, max_turns=args.max_turns)
     print(f"JAX ready in {time.perf_counter() - t0:.2f}s.")

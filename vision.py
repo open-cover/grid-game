@@ -116,6 +116,10 @@ RAY_DY, RAY_DX, RAY_VALID, RAY_DIR_Y, RAY_DIR_X = _build_ray_tables()
 ONEWAY_NORMAL_Y = jnp.array([0.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0], dtype=jnp.float32)
 ONEWAY_NORMAL_X = jnp.array([0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.0], dtype=jnp.float32)
 
+# Direct left & right peripheral offsets indexed by facing (N=0, E=1, S=2, W=3)
+_SIDE_DY = jnp.array([[0, 0], [-1, 1], [0, 0], [1, -1]], dtype=jnp.int32)
+_SIDE_DX = jnp.array([[-1, 1], [0, 0], [1, -1], [0, 0]], dtype=jnp.int32)
+
 
 def compute_agent_visibility(
     grid: jax.Array, pos: jax.Array, facing: jax.Array
@@ -161,6 +165,11 @@ def compute_agent_visibility(
 
     vis = jnp.zeros((h, w), dtype=jnp.bool_)
     vis = vis.at[ys_clip, xs_clip].max(step_vis)
+    # Peripheral vision: agents also see the 2 cells directly left and right of their facing
+    sy = y0 + _SIDE_DY[facing]
+    sx = x0 + _SIDE_DX[facing]
+    s_in = (sy >= 0) & (sy < h) & (sx >= 0) & (sx < w)
+    vis = vis.at[jnp.clip(sy, 0, h - 1), jnp.clip(sx, 0, w - 1)].max(s_in)
     vis = vis.at[y0, x0].set(True)
     return vis
 

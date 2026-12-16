@@ -155,6 +155,29 @@
     color: var(--muted);
     line-height: 1.45;
   }
+  .overlay-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+  }
+  .ov-btn {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 8px;
+    font-size: 12px;
+    text-align: left;
+  }
+  .ov-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 2px;
+    flex-shrink: 0;
+  }
+  .btn-mini {
+    padding: 2px 7px;
+    font-size: 11px;
+  }
 </style>
 </head>
 <body>
@@ -218,6 +241,33 @@
     </div>
 
     <div class="card">
+      <div class="row-between">
+        <span class="card-title">Heatmaps &amp; Belief</span>
+        <button id="btnClearOverlays" class="btn-mini" title="Turn off all heatmap overlays">Clear</button>
+      </div>
+      <div class="overlay-grid">
+        <button id="ovVipPossible" class="ov-btn" title="Sound VIP possibility mask (Attack info only)">
+          <span class="ov-dot" style="background:#facc15;"></span>VIP Possible
+        </button>
+        <button id="ovVipHeat" class="ov-btn" title="Attack's decaying last-seen VIP heatmap">
+          <span class="ov-dot" style="background:#f59e0b;"></span>VIP Heat
+        </button>
+        <button id="ovAtkEnemyHeat" class="ov-btn" title="Attack's decaying non-VIP guard heatmap">
+          <span class="ov-dot" style="background:#fb7185;"></span>Guard Heat
+        </button>
+        <button id="ovAtkRecency" class="ov-btn" title="Attack's decaying vision recency / freshness">
+          <span class="ov-dot" style="background:#2dd4bf;"></span>Atk Recency
+        </button>
+        <button id="ovDefEnemyHeat" class="ov-btn" title="Defense's decaying attacker heatmap">
+          <span class="ov-dot" style="background:#38bdf8;"></span>Atk Heat (Def)
+        </button>
+        <button id="ovDefRecency" class="ov-btn" title="Defense's decaying vision recency / freshness">
+          <span class="ov-dot" style="background:#c084fc;"></span>Def Recency
+        </button>
+      </div>
+    </div>
+
+    <div class="card">
       <span class="card-title">World / Seed / Time Limit</span>
       <div class="row">
         <input id="seedInput" type="number" step="1" value="42" title="PRNG Seed" />
@@ -274,13 +324,18 @@ const PHASE_PLACE_VIP = 0;
 const PHASE_WALLS = 1;
 const PHASE_SPAWN_DEF = 2;
 const PHASE_PLAY = 3;
-const ACTION_FIRE = 8;
+const ACTION_FIRE = 12;
 
 const DIR_NAMES = ["N", "E", "S", "W"];
 const DIR_DY = [-1, 0, 1, 0];
 const DIR_DX = [0, 1, 0, -1];
 const DIR_ANGLES = [-Math.PI / 2, 0, Math.PI / 2, Math.PI];
-const ACTION_NAMES = ["Move N", "Move E", "Move S", "Move W", "Face N", "Face E", "Face S", "Face W", "Fire"];
+const ACTION_NAMES = [
+  "Move N", "Move E", "Move S", "Move W",
+  "Move NE", "Move SE", "Move SW", "Move NW",
+  "Face N", "Face E", "Face S", "Face W",
+  "Fire",
+];
 
 const canvas = document.getElementById("board");
 const ctx = canvas.getContext("2d");
@@ -290,11 +345,25 @@ let currentFrame = null;
 let currentGrid = null; // Uint8Array(H * W)
 let currentVis = null; // Uint8Array(N_AGENTS * H * W)
 let currentAtkExplored = null; // Uint8Array(H * W)
+let currentVipPossible = null; // Uint8Array(H * W)
+let currentAtkRecency = null; // Uint8Array(H * W), 0..255
+let currentDefRecency = null; // Uint8Array(H * W), 0..255
+let currentAtkEnemyHeat = null; // Uint8Array(H * W), 0..255
+let currentAtkVipHeat = null; // Uint8Array(H * W), 0..255
+let currentDefEnemyHeat = null; // Uint8Array(H * W), 0..255
 let maxTurn = 0;
 let autoMode = true;
 let inFlight = false;
 let pov = "god"; // "god" | "atk" | "def"
 let selectedAgent = null;
+const overlays = {
+  vipPossible: false,
+  vipHeat: false,
+  atkEnemyHeat: false,
+  atkRecency: false,
+  defEnemyHeat: false,
+  defRecency: false,
+};
 
 // TPS tracking
 let tpsCount = 0;
@@ -346,6 +415,24 @@ function applyFramePayload(data) {
   currentGrid = unpackGrid(currentFrame.grid_b64);
   currentVis = unpackVis(currentFrame.vis_b64, meta.n_agents, meta.grid_size);
   currentAtkExplored = unpackVis(currentFrame.atk_explored_b64, 1, meta.grid_size);
+  currentVipPossible = currentFrame.atk_vip_possible_b64
+    ? unpackVis(currentFrame.atk_vip_possible_b64, 1, meta.grid_size)
+    : null;
+  currentAtkRecency = currentFrame.atk_vis_recency_b64
+    ? unpackGrid(currentFrame.atk_vis_recency_b64)
+    : null;
+  currentDefRecency = currentFrame.def_vis_recency_b64
+    ? unpackGrid(currentFrame.def_vis_recency_b64)
+    : null;
+  currentAtkEnemyHeat = currentFrame.atk_enemy_heat_b64
+    ? unpackGrid(currentFrame.atk_enemy_heat_b64)
+    : null;
+  currentAtkVipHeat = currentFrame.atk_vip_heat_b64
+    ? unpackGrid(currentFrame.atk_vip_heat_b64)
+    : null;
+  currentDefEnemyHeat = currentFrame.def_enemy_heat_b64
+    ? unpackGrid(currentFrame.def_enemy_heat_b64)
+    : null;
 
   document.getElementById("turnNum").textContent = currentFrame.turn;
   document.getElementById("maxTurn").textContent = maxTurn;
@@ -449,14 +536,48 @@ function updateSelectedInfo() {
   btn.style.display = "block";
 }
 
+const frameCache = new Map();
+let prefetchPromise = null;
+const BATCH_COUNT = 24;
+
+function prefetchBatch(start) {
+  if (prefetchPromise) return prefetchPromise;
+  prefetchPromise = fetch(`/api/turns?start=${Math.max(0, start)}&count=${BATCH_COUNT}`)
+    .then(r => (r.ok ? r.json() : null))
+    .then(data => {
+      if (data && Array.isArray(data.frames)) {
+        for (const f of data.frames) frameCache.set(f.turn, { max_turn: data.max_turn, max_turns: data.max_turns, frame: f });
+      }
+      return data;
+    })
+    .finally(() => { prefetchPromise = null; });
+  return prefetchPromise;
+}
+
 async function fetchTurn(t) {
+  const idx = Math.max(0, Math.floor(t));
+  const cached = frameCache.get(idx);
+  if (cached) {
+    applyFramePayload(cached);
+    // Background prefetch next batch before buffer runs dry
+    if (!cached.frame.done && !frameCache.has(idx + 12)) {
+      prefetchBatch(idx + 12);
+    }
+    return;
+  }
   if (inFlight) return;
   inFlight = true;
   try {
-    const res = await fetch(`/api/turn?t=${Math.max(0, Math.floor(t))}`);
+    const res = await fetch(`/api/turns?start=${idx}&count=${BATCH_COUNT}`);
     if (!res.ok) return;
     const data = await res.json();
-    applyFramePayload(data);
+    if (data && Array.isArray(data.frames) && data.frames.length > 0) {
+      for (const f of data.frames) {
+        frameCache.set(f.turn, { max_turn: data.max_turn, max_turns: data.max_turns, frame: f });
+      }
+      const chosen = frameCache.get(idx) || { max_turn: data.max_turn, max_turns: data.max_turns, frame: data.frames[data.frames.length - 1] };
+      applyFramePayload(chosen);
+    }
   } finally {
     inFlight = false;
   }
@@ -468,6 +589,7 @@ async function resetWorld(seed, maxTurns) {
   while (inFlight) await new Promise(r => setTimeout(r, 10));
   inFlight = true;
   try {
+    frameCache.clear();
     const params = new URLSearchParams();
     if (seed !== undefined && !Number.isNaN(seed)) params.set("seed", seed);
     if (maxTurns !== undefined && !Number.isNaN(maxTurns) && maxTurns > 0) {
@@ -481,7 +603,9 @@ async function resetWorld(seed, maxTurns) {
     document.getElementById("seedInput").value = meta.seed;
     document.getElementById("limitInput").value = meta.max_turns;
     selectedAgent = null;
+    if (data.frame) frameCache.set(data.frame.turn, { max_turn: data.max_turn, max_turns: data.max_turns, frame: data.frame });
     applyFramePayload(data);
+    prefetchBatch(1);
   } finally {
     inFlight = false;
   }
@@ -606,8 +730,80 @@ function render() {
     }
   }
 
-  // Draw walls & glass (in Atk POV, only show walls in cumulative explored fog)
+  // Draw optional heatmap & belief overlays (above fog-of-war, below walls & agents)
+  const anyOverlay =
+    overlays.atkRecency ||
+    overlays.defRecency ||
+    overlays.vipPossible ||
+    overlays.atkEnemyHeat ||
+    overlays.vipHeat ||
+    overlays.defEnemyHeat;
+  if (anyOverlay) {
+    for (let y = 0; y < G; y++) {
+      for (let x = 0; x < G; x++) {
+        const idx = y * G + x;
+        const cx = x * cell;
+        const cy = y * cell;
+
+        if (overlays.atkRecency && currentAtkRecency) {
+          const v = currentAtkRecency[idx] / 255;
+          if (v > 0.01) {
+            ctx.fillStyle = `rgba(45, 212, 191, ${(v * 0.42).toFixed(3)})`;
+            ctx.fillRect(cx, cy, cell, cell);
+          }
+        }
+        if (overlays.defRecency && currentDefRecency) {
+          const v = currentDefRecency[idx] / 255;
+          if (v > 0.01) {
+            ctx.fillStyle = `rgba(192, 132, 252, ${(v * 0.42).toFixed(3)})`;
+            ctx.fillRect(cx, cy, cell, cell);
+          }
+        }
+        if (overlays.vipPossible && currentVipPossible && currentVipPossible[idx]) {
+          ctx.fillStyle = "rgba(250, 204, 21, 0.24)";
+          ctx.fillRect(cx, cy, cell, cell);
+          ctx.strokeStyle = "rgba(250, 204, 21, 0.45)";
+          ctx.lineWidth = 1;
+          ctx.strokeRect(cx + 0.5, cy + 0.5, cell - 1, cell - 1);
+        }
+        if (overlays.atkEnemyHeat && currentAtkEnemyHeat) {
+          const v = currentAtkEnemyHeat[idx] / 255;
+          if (v > 0.02) {
+            ctx.fillStyle = `rgba(251, 113, 133, ${(0.18 + v * 0.68).toFixed(3)})`;
+            ctx.fillRect(cx + 1, cy + 1, cell - 2, cell - 2);
+            ctx.strokeStyle = `rgba(251, 113, 133, ${(0.4 + v * 0.6).toFixed(3)})`;
+            ctx.lineWidth = 1.5;
+            ctx.strokeRect(cx + 1, cy + 1, cell - 2, cell - 2);
+          }
+        }
+        if (overlays.vipHeat && currentAtkVipHeat) {
+          const v = currentAtkVipHeat[idx] / 255;
+          if (v > 0.02) {
+            ctx.fillStyle = `rgba(245, 158, 11, ${(0.20 + v * 0.70).toFixed(3)})`;
+            ctx.fillRect(cx + 1, cy + 1, cell - 2, cell - 2);
+            ctx.strokeStyle = `rgba(250, 204, 21, ${(0.45 + v * 0.55).toFixed(3)})`;
+            ctx.lineWidth = 1.5;
+            ctx.strokeRect(cx + 1, cy + 1, cell - 2, cell - 2);
+          }
+        }
+        if (overlays.defEnemyHeat && currentDefEnemyHeat) {
+          const v = currentDefEnemyHeat[idx] / 255;
+          if (v > 0.02) {
+            ctx.fillStyle = `rgba(56, 189, 248, ${(0.18 + v * 0.68).toFixed(3)})`;
+            ctx.fillRect(cx + 1, cy + 1, cell - 2, cell - 2);
+            ctx.strokeStyle = `rgba(56, 189, 248, ${(0.4 + v * 0.6).toFixed(3)})`;
+            ctx.lineWidth = 1.5;
+            ctx.strokeRect(cx + 1, cy + 1, cell - 2, cell - 2);
+          }
+        }
+      }
+    }
+  }
+
+  // Draw walls & glass (in Atk POV, only show walls in cumulative explored fog;
+  // in All/Def POV during PHASE_PLAY, dim walls not yet discovered by Attack)
   const maskAtkWalls = selectedAgent === null && pov === "atk" && currentAtkExplored;
+  const dimUnexploredWalls = !maskAtkWalls && currentAtkExplored && currentFrame.phase === 3;
   for (let y = 0; y < G; y++) {
     for (let x = 0; x < G; x++) {
       const idx = y * G + x;
@@ -617,6 +813,8 @@ function render() {
       const cx = x * cell;
       const cy = y * cell;
 
+      const isDim = dimUnexploredWalls && !currentAtkExplored[idx];
+      if (isDim) ctx.globalAlpha = 0.35;
       if (tile === TILE_OPAQUE) {
         ctx.fillStyle = "#566075";
         ctx.fillRect(cx + 0.5, cy + 0.5, cell - 1, cell - 1);
@@ -629,6 +827,7 @@ function render() {
       } else if (tile >= TILE_ONEWAY_N) {
         drawOneWayGlass(cx, cy, cell, tile);
       }
+      if (isDim) ctx.globalAlpha = 1.0;
     }
   }
 
@@ -813,6 +1012,32 @@ document.getElementById("btnClearSel").onclick = () => {
   render();
 };
 
+const overlayBindings = [
+  ["ovVipPossible", "vipPossible"],
+  ["ovVipHeat", "vipHeat"],
+  ["ovAtkEnemyHeat", "atkEnemyHeat"],
+  ["ovAtkRecency", "atkRecency"],
+  ["ovDefEnemyHeat", "defEnemyHeat"],
+  ["ovDefRecency", "defRecency"],
+];
+function syncOverlayButtons() {
+  for (const [id, key] of overlayBindings) {
+    document.getElementById(id).classList.toggle("active", overlays[key]);
+  }
+}
+for (const [id, key] of overlayBindings) {
+  document.getElementById(id).onclick = () => {
+    overlays[key] = !overlays[key];
+    syncOverlayButtons();
+    render();
+  };
+}
+document.getElementById("btnClearOverlays").onclick = () => {
+  for (const [, key] of overlayBindings) overlays[key] = false;
+  syncOverlayButtons();
+  render();
+};
+
 document.getElementById("btnReset").onclick = () => {
   const s = parseInt(document.getElementById("seedInput").value, 10);
   const lim = parseInt(document.getElementById("limitInput").value, 10);
@@ -824,6 +1049,95 @@ document.getElementById("btnRandSeed").onclick = () => {
   document.getElementById("seedInput").value = s;
   resetWorld(s, Number.isNaN(lim) ? undefined : lim);
 };
+
+// Pure-JS local GIF89a encoder (zero network upload — encodes directly in browser RAM)
+function buildGifPalette676() {
+  const pal = new Uint8Array(256 * 3);
+  let i = 0;
+  for (let r = 0; r < 6; r++) {
+    for (let g = 0; g < 7; g++) {
+      for (let b = 0; b < 6; b++) {
+        pal[i++] = Math.round((r * 255) / 5);
+        pal[i++] = Math.round((g * 255) / 6);
+        pal[i++] = Math.round((b * 255) / 5);
+      }
+    }
+  }
+  return pal;
+}
+
+function lzwEncodeGif(indices, minCodeSize) {
+  const clearCode = 1 << minCodeSize;
+  const eoiCode = clearCode + 1;
+  const out = [];
+  let bitBuf = 0;
+  let bitCount = 0;
+  let block = [];
+
+  function flushBlock() {
+    if (block.length > 0) {
+      out.push(block.length);
+      for (let i = 0; i < block.length; i++) out.push(block[i]);
+      block = [];
+    }
+  }
+  function writeCode(code, size) {
+    bitBuf |= code << bitCount;
+    bitCount += size;
+    while (bitCount >= 8) {
+      block.push(bitBuf & 0xff);
+      if (block.length === 255) flushBlock();
+      bitBuf >>= 8;
+      bitCount -= 8;
+    }
+  }
+
+  let codeSize = minCodeSize + 1;
+  let nextCode = eoiCode + 1;
+  // Flat hash table for (prefix << 8 | k) -> code (fast, zero GC churn)
+  const TABLE_SIZE = 8192;
+  const keys = new Int32Array(TABLE_SIZE).fill(-1);
+  const vals = new Int16Array(TABLE_SIZE);
+
+  function resetTable() {
+    keys.fill(-1);
+    codeSize = minCodeSize + 1;
+    nextCode = eoiCode + 1;
+  }
+
+  writeCode(clearCode, codeSize);
+  let prefix = indices[0];
+  for (let i = 1; i < indices.length; i++) {
+    const k = indices[i];
+    const key = (prefix << 8) | k;
+    let slot = ((key * 2654435761) >>> 19) & (TABLE_SIZE - 1);
+    let found = -1;
+    while (keys[slot] !== -1) {
+      if (keys[slot] === key) { found = vals[slot]; break; }
+      slot = (slot + 1) & (TABLE_SIZE - 1);
+    }
+    if (found !== -1) {
+      prefix = found;
+    } else {
+      writeCode(prefix, codeSize);
+      if (nextCode < 4096) {
+        keys[slot] = key;
+        vals[slot] = nextCode++;
+        if (nextCode > (1 << codeSize) && codeSize < 12) codeSize++;
+      } else {
+        writeCode(clearCode, codeSize);
+        resetTable();
+      }
+      prefix = k;
+    }
+  }
+  writeCode(prefix, codeSize);
+  writeCode(eoiCode, codeSize);
+  if (bitCount > 0) block.push(bitBuf & 0xff);
+  flushBlock();
+  out.push(0); // block terminator
+  return new Uint8Array(out);
+}
 
 async function exportGif() {
   if (!meta || !currentFrame) return;
@@ -845,30 +1159,79 @@ async function exportGif() {
   btn.disabled = true;
   inFlight = true;
   try {
-    const blobs = [];
+    const outW = 480;
+    const outH = Math.round((canvas.height / canvas.width) * outW);
+    const off = document.createElement("canvas");
+    off.width = outW;
+    off.height = outH;
+    const offCtx = off.getContext("2d", { willReadFrequently: true });
+
+    const palette = buildGifPalette676();
+    const delayCs = Math.max(2, Math.round(100 / fps));
+    const parts = [];
+
+    // Header + Logical Screen Descriptor + Global Color Table (256 colors)
+    const hdr = new Uint8Array(13);
+    hdr.set([0x47, 0x49, 0x46, 0x38, 0x39, 0x61]); // GIF89a
+    hdr[6] = outW & 0xff; hdr[7] = (outW >> 8) & 0xff;
+    hdr[8] = outH & 0xff; hdr[9] = (outH >> 8) & 0xff;
+    hdr[10] = 0xf7; // GCT flag=1, color res=7, sort=0, size=7 (256)
+    hdr[11] = 0; hdr[12] = 0;
+    parts.push(hdr, palette);
+    // Netscape 2.0 infinite loop extension
+    parts.push(new Uint8Array([
+      0x21, 0xff, 0x0b,
+      0x4e, 0x45, 0x54, 0x53, 0x43, 0x41, 0x50, 0x45, 0x32, 0x2e, 0x30,
+      0x03, 0x01, 0x00, 0x00, 0x00,
+    ]));
+
+    const gce = new Uint8Array([0x21, 0xf9, 0x04, 0x00, delayCs & 0xff, (delayCs >> 8) & 0xff, 0x00, 0x00]);
+    const imgDesc = new Uint8Array([
+      0x2c, 0, 0, 0, 0,
+      outW & 0xff, (outW >> 8) & 0xff,
+      outH & 0xff, (outH >> 8) & 0xff,
+      0x00, 0x08, // no local color table, LZW minCodeSize=8
+    ]);
+
+    const indices = new Uint8Array(outW * outH);
     const total = endT - startT + 1;
+    let rendered = 0;
     for (let t = startT; t <= endT; t++) {
-      status.textContent = `Rendering frame ${t - startT + 1} / ${total}...`;
-      const res = await fetch(`/api/turn?t=${t}`);
-      if (!res.ok) throw new Error(`Failed to fetch turn ${t}`);
-      const data = await res.json();
+      let data = frameCache.get(t);
+      if (!data) {
+        status.textContent = `Fetching batch ${t - startT + 1} / ${total}...`;
+        const need = Math.min(64, endT - t + 1);
+        const res = await fetch(`/api/turns?start=${t}&count=${need}`);
+        if (!res.ok) throw new Error(`Failed to fetch turns starting at ${t}`);
+        const batch = await res.json();
+        if (batch && Array.isArray(batch.frames)) {
+          for (const f of batch.frames) {
+            frameCache.set(f.turn, { max_turn: batch.max_turn, max_turns: batch.max_turns, frame: f });
+          }
+        }
+        data = frameCache.get(t);
+        if (!data) break;
+      }
       applyFramePayload(data);
-      const blob = await new Promise(resolve => canvas.toBlob(resolve, "image/png"));
-      if (blob) blobs.push(blob);
+      offCtx.drawImage(canvas, 0, 0, outW, outH);
+      const rgba = offCtx.getImageData(0, 0, outW, outH).data;
+      for (let p = 0, j = 0; p < indices.length; p++, j += 4) {
+        const r = ((rgba[j] * 5 + 127) / 255) | 0;
+        const g = ((rgba[j + 1] * 6 + 127) / 255) | 0;
+        const b = ((rgba[j + 2] * 5 + 127) / 255) | 0;
+        indices[p] = r * 42 + g * 6 + b;
+      }
+      parts.push(gce, imgDesc, lzwEncodeGif(indices, 8));
+      rendered++;
+      if (rendered % 8 === 0 || t === endT) {
+        status.textContent = `Encoding locally ${rendered} / ${total}...`;
+        await new Promise(r => setTimeout(r, 0));
+      }
       if (data.frame.done && t < endT) break;
     }
 
-    status.textContent = `Encoding ${blobs.length} frames to GIF...`;
-    const payload = new Blob(blobs, { type: "application/octet-stream" });
-    const expRes = await fetch(`/api/export_gif?fps=${fps}&width=600`, {
-      method: "POST",
-      body: payload,
-    });
-    if (!expRes.ok) {
-      const errTxt = await expRes.text();
-      throw new Error(errTxt || `HTTP ${expRes.status}`);
-    }
-    const gifBlob = await expRes.blob();
+    parts.push(new Uint8Array([0x3b])); // GIF trailer
+    const gifBlob = new Blob(parts, { type: "image/gif" });
     const url = URL.createObjectURL(gifBlob);
     const a = document.createElement("a");
     a.href = url;
@@ -878,11 +1241,16 @@ async function exportGif() {
     a.remove();
     URL.revokeObjectURL(url);
     const kb = (gifBlob.size / 1024).toFixed(0);
-    status.textContent = `Exported ${blobs.length} frames (${kb} KB) at ${fps} fps.`;
+    status.textContent = `Exported ${rendered} frames locally (${kb} KB) at ${fps} fps.`;
 
-    // Restore previous turn view
-    const restoreRes = await fetch(`/api/turn?t=${savedTurn}`);
-    if (restoreRes.ok) applyFramePayload(await restoreRes.json());
+    // Restore previous turn view from cache
+    const restoreCached = frameCache.get(savedTurn);
+    if (restoreCached) {
+      applyFramePayload(restoreCached);
+    } else {
+      const restoreRes = await fetch(`/api/turn?t=${savedTurn}`);
+      if (restoreRes.ok) applyFramePayload(await restoreRes.json());
+    }
   } catch (err) {
     status.textContent = `Export failed: ${err.message}`;
   } finally {

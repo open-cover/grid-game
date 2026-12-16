@@ -22,12 +22,18 @@ DIR_W = 3
 DIR_DY = (-1, 0, 1, 0)
 DIR_DX = (0, 1, 0, -1)
 
+# Movement directions (8-way: N, E, S, W, NE, SE, SW, NW)
+N_MOVE_DIRS = 8
+MOVE_DY = (-1, 0, 1, 0, -1, 1, 1, -1)
+MOVE_DX = (0, 1, 0, -1, 1, 1, -1, -1)
+
 # Play-phase actions:
-# 0..3 = move N/E/S/W (keeps facing)
-# 4..7 = rotate to face N/E/S/W
-# 8    = fire along facing ray (non-VIP only; lethal vs flanked enemy or VIP from any angle)
-ACTION_FIRE = 8
-N_ACTIONS = 9
+# 0..7  = move N/E/S/W/NE/SE/SW/NW (keeps facing; diagonal blocked if both side-sharing tiles are walls)
+# 8..11 = rotate to face N/E/S/W
+# 12    = fire along facing ray (non-VIP only; lethal vs flanked enemy or VIP from any angle)
+ACTION_ROT_START = N_MOVE_DIRS
+ACTION_FIRE = 12
+N_ACTIONS = 13
 
 # Asymmetric combat parameters
 FIRE_RANGE = 3        # Cardinal ray length in cells (hits hallway from 2-deep alcove)
@@ -36,7 +42,9 @@ ATK_FIRE_STUN = 0     # Attacker recovery turns after firing (stays mobile)
 DEF_FIRE_STUN = 1     # Defender guard recovery turns after firing (anti-camp / tradeable)
 ATK_FIRE_COOLDOWN = 1 # Attacker turns before firing again
 DEF_FIRE_COOLDOWN = 2 # Defender guard turns before firing again
+GUNSHOT_HEAR_RADIUS = 8  # L2 radius (cells, ignores walls) for opposing team to hear gunfire pings
 HEATMAP_DECAY = 0.85  # Per-turn decay for shared team last-seen enemy heatmaps
+VIS_RECENCY_DECAY = 0.95  # Per-turn decay for shared team vision recency / freshness maps
 
 # Block wall tile types (uint8)
 TILE_EMPTY = 0
@@ -62,9 +70,9 @@ WINNER_DEFEND = 1
 
 # Maze-scale per-type wall budgets (all multiples of WALLS_PER_SETUP_TURN)
 WALLS_PER_SETUP_TURN = 4
-BUDGET_OPAQUE = 180
+BUDGET_OPAQUE = 144
 BUDGET_GLASS_2WAY = 24
-BUDGET_ONEWAY = 24
+BUDGET_ONEWAY = 12
 WALL_BUDGET = (BUDGET_OPAQUE, BUDGET_GLASS_2WAY, BUDGET_ONEWAY)
 TOTAL_WALL_BUDGET = BUDGET_OPAQUE + BUDGET_GLASS_2WAY + BUDGET_ONEWAY
 WALL_SETUP_TURNS = TOTAL_WALL_BUDGET // WALLS_PER_SETUP_TURN
