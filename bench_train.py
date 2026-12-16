@@ -36,10 +36,12 @@ def profile_config(
     adv_filt_rate: float,
     iters: int,
     split_profile: bool = True,
+    setup_reuse: int = 4,
 ):
     cfg = TrainConfig(
         size=size,
         num_envs=num_envs,
+        setup_reuse=setup_reuse,
         rollout_steps=rollout_steps,
         minibatch=minibatch,
         bf16=bf16,
@@ -49,14 +51,10 @@ def profile_config(
     train_step, rollout_fn, learn_fn, info = make_train_fns(cfg, net_cfg)
 
     key = jax.random.PRNGKey(0)
-    k_pol, k_env, k_run = jax.random.split(key, 3)
+    k_pol, k_run = jax.random.split(key, 2)
     params = init_policy_params(k_pol, net_cfg)
     ema_params = jax.tree.map(jnp.copy, params)
     opt_state = init_adam(params)
-    env_states = jax.jit(jax.vmap(env_reset, in_axes=(0, None)))(
-        jax.random.split(k_env, num_envs), cfg.max_turns
-    )
-    jax.block_until_ready(env_states)
 
     n_params = count_params(params)
 
@@ -64,24 +62,24 @@ def profile_config(
     learn_dt = 0.0
     if split_profile:
         # Warmup compile rollout & learn separately
-        final_st, traj, last_vp_atk, last_vp_def, k_out = rollout_fn(params, env_states, k_run)
+        setup_traj, play_traj, last_vp_atk, last_vp_def, k_out = rollout_fn(params, k_run)
         jax.block_until_ready(last_vp_atk)
         p2, e2, o2, m2, _ = learn_fn(
-            params, ema_params, opt_state, traj, last_vp_atk, last_vp_def,
+            params, ema_params, opt_state, setup_traj, play_traj, last_vp_atk, last_vp_def,
             jnp.float32(0.0), k_out,
         )
         jax.block_until_ready(m2)
 
         t0 = time.perf_counter()
         for _ in range(iters):
-            final_st, traj, last_vp_atk, last_vp_def, k_out = rollout_fn(params, final_st, k_out)
+            setup_traj, play_traj, last_vp_atk, last_vp_def, k_out = rollout_fn(params, k_out)
             jax.block_until_ready(last_vp_atk)
         roll_dt = (time.perf_counter() - t0) / iters
 
         t0 = time.perf_counter()
         for _ in range(iters):
             p2, e2, o2, m2, k_out = learn_fn(
-                p2, e2, o2, traj, last_vp_atk, last_vp_def,
+                p2, e2, o2, setup_traj, play_traj, last_vp_atk, last_vp_def,
                 jnp.float32(1.0), k_out,
             )
             jax.block_until_ready(m2)
@@ -92,7 +90,6 @@ def profile_config(
         params=params,
         ema_params=ema_params,
         opt_state=opt_state,
-        env_states=env_states,
         rng_key=k_run,
         it=jnp.int32(0),
     )
@@ -123,6 +120,7 @@ def main():
     ap = argparse.ArgumentParser(description="Ataraxos JAX Throughput Profiler")
     ap.add_argument("--size", default="base")
     ap.add_argument("--num-envs", type=int, default=2048)
+    ap.add_argument("--setup-reuse", type=int, default=4)
     ap.add_argument("--rollout-steps", type=int, default=128)
     ap.add_argument("--minibatch", type=int, default=4096)
     ap.add_argument("--bf16", default="auto")
@@ -159,6 +157,7 @@ def main():
             args.adv_filt_rate,
             args.iters,
             not args.no_split,
+            args.setup_reuse,
         )
 
 

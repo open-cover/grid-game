@@ -17,7 +17,7 @@ Phases:
      optionally by living teammates when ALLIES_BLOCK_FIRE is True):
      - Non-VIPs (both Attackers and Guards): lethal to VIP from any angle;
        lethal to non-VIP enemies only when not facing the shooter.
-     - Firing applies team-specific recovery stun / cooldown (no sound pings).
+     - Firing applies team-specific cooldown (no sound pings).
      - VIP: unarmed (no-op).
    - Attack wins by eliminating the VIP; Defense wins if VIP survives max_turns
      or all Attackers are eliminated.
@@ -46,8 +46,6 @@ from config import (
     ACTION_FIRE,
     FIRE_RANGE,
     ALLIES_BLOCK_FIRE,
-    ATK_FIRE_STUN,
-    DEF_FIRE_STUN,
     ATK_FIRE_COOLDOWN,
     DEF_FIRE_COOLDOWN,
     HEATMAP_DECAY,
@@ -98,6 +96,7 @@ _FIRE_STEPS = jnp.arange(1, FIRE_RANGE + 1, dtype=jnp.int32)
 
 class EnvState(NamedTuple):
     grid: jax.Array             # (H, W) uint8
+    wall_group: jax.Array       # (H, W) bool active 8-adjacent wall stroke during PHASE_WALLS
     reachable: jax.Array        # (H, W) bool (valid after PHASE_WALLS completes)
     atk_explored: jax.Array     # (H, W) bool cumulative terrain explored by Attack
     atk_vis_recency: jax.Array  # (H, W) float32 decaying Attack vision freshness (1.0=now)
@@ -110,7 +109,6 @@ class EnvState(NamedTuple):
     facing: jax.Array           # (MAX_AGENTS,) int32 in 0..3
     alive: jax.Array            # (MAX_AGENTS,) bool
     dead: jax.Array             # (MAX_AGENTS,) bool (True for killed-in-play AND pre-killed slots; False for unplaced guards)
-    stun: jax.Array             # (MAX_AGENTS,) int32 remaining recovery/lockout turns
     fire_cd: jax.Array          # (MAX_AGENTS,) int32 remaining fire cooldown turns
     team: jax.Array             # (MAX_AGENTS,) int32 in {0, 1}
     n_attackers: jax.Array      # () int32 starting attacker count for this episode (1..MAX_ATTACKERS)
@@ -141,6 +139,20 @@ def valid_vip_spawn_mask(state: EnvState) -> jax.Array:
     return (state.grid == TILE_EMPTY) & (~_IN_VIP_FORBIDDEN)
 
 
+def dilate_8(mask: jax.Array) -> jax.Array:
+    """Expand a (H, W) bool mask to its 8-adjacent (3x3) neighborhood."""
+    h = (
+        mask
+        | jnp.pad(mask[:, 1:], ((0, 0), (0, 1)))
+        | jnp.pad(mask[:, :-1], ((0, 0), (1, 0)))
+    )
+    return (
+        h
+        | jnp.pad(h[1:, :], ((0, 1), (0, 0)))
+        | jnp.pad(h[:-1, :], ((1, 0), (0, 0)))
+    )
+
+
 def valid_wall_cell_mask(state: EnvState) -> jax.Array:
     """Return (H, W) bool mask of legal cells for wall placement (excludes spawn & VIP)."""
     vip_cell = (
@@ -149,6 +161,11 @@ def valid_wall_cell_mask(state: EnvState) -> jax.Array:
         & state.alive[VIP_INDEX]
     )
     return (state.grid == TILE_EMPTY) & (~_IN_ATK_SPAWN) & (~vip_cell)
+
+
+def valid_wall_adj_mask(state: EnvState) -> jax.Array:
+    """Return (H, W) bool mask of legal cells 8-adjacent to the active wall group."""
+    return dilate_8(state.wall_group) & valid_wall_cell_mask(state)
 
 
 def valid_defender_spawn_mask(state: EnvState) -> jax.Array:
@@ -305,8 +322,8 @@ def reset(
     n_attackers: int | jax.Array = MAX_ATTACKERS,
     n_defenders: int | jax.Array = MAX_DEFENDERS,
 ) -> EnvState:
-    """Reset environment with empty grid, attacker spawns, and full defender setup."""
-    k_atk, k_face = jax.random.split(key, 2)
+    """Reset environment with random VIP placement, attacker spawns, and Defense wall setup."""
+    k_atk, k_vip, k_face = jax.random.split(key, 3)
 
     n_atk = jnp.clip(jnp.asarray(n_attackers, dtype=jnp.int32), 1, MAX_ATTACKERS)
     n_def = jnp.clip(jnp.asarray(n_defenders, dtype=jnp.int32), 1, MAX_DEFENDERS)
@@ -315,6 +332,7 @@ def reset(
     def_dead_init = jnp.arange(MAX_DEFENDERS, dtype=jnp.int32) >= n_def
 
     grid = jnp.zeros((GRID_SIZE, GRID_SIZE), dtype=jnp.uint8)
+    zero_bool = jnp.zeros((GRID_SIZE, GRID_SIZE), dtype=jnp.bool_)
 
     # Spawn living attackers on distinct cells inside [1:SPAWN_SIZE-1, 1:SPAWN_SIZE-1];
     # pre-killed attacker slots sit dead at [0, 0].
@@ -328,16 +346,27 @@ def reset(
         atk_spawn_pos,
         jnp.zeros((MAX_ATTACKERS, 2), dtype=jnp.int32),
     )
-    # Defenders start unplaced (alive=False); pre-killed guard slots start dead=True at [0, 0].
-    def_pos = jnp.zeros((MAX_DEFENDERS, 2), dtype=jnp.int32)
+
+    # Randomly place VIP uniformly outside _IN_VIP_FORBIDDEN; guards start unplaced.
+    vip_scores = jnp.where(
+        (~_IN_VIP_FORBIDDEN).reshape(-1),
+        jax.random.uniform(k_vip, (GRID_SIZE * GRID_SIZE,)),
+        -1.0,
+    )
+    vip_cell_idx = jnp.argmax(vip_scores).astype(jnp.int32)
+    vip_y = vip_cell_idx // GRID_SIZE
+    vip_x = vip_cell_idx % GRID_SIZE
+
+    def_pos = jnp.zeros((MAX_DEFENDERS, 2), dtype=jnp.int32).at[0].set(
+        jnp.array([vip_y, vip_x], dtype=jnp.int32)
+    )
     pos = jnp.concatenate([atk_pos, def_pos], axis=0)
 
     facing = jax.random.randint(k_face, (MAX_AGENTS,), 0, 4, dtype=jnp.int32)
-    alive = jnp.concatenate(
-        [atk_live_init, jnp.zeros((MAX_DEFENDERS,), dtype=jnp.bool_)], axis=0
-    )
+    vip_f = facing[VIP_INDEX]
+    def_alive_init = jnp.zeros((MAX_DEFENDERS,), dtype=jnp.bool_).at[0].set(True)
+    alive = jnp.concatenate([atk_live_init, def_alive_init], axis=0)
     dead = jnp.concatenate([atk_dead_init, def_dead_init], axis=0)
-    stun = jnp.zeros((MAX_AGENTS,), dtype=jnp.int32)
     fire_cd = jnp.zeros((MAX_AGENTS,), dtype=jnp.int32)
 
     budget = (
@@ -345,29 +374,51 @@ def reset(
         if wall_budget is None
         else jnp.asarray(wall_budget, dtype=jnp.int32)
     )
-    phase = jnp.int32(PHASE_PLACE_VIP)
-    # If zero walls, whole grid is already reachable after VIP placement
+    has_walls = jnp.sum(budget) > 0
+    needs_guards = n_def > 1
+    phase = jnp.where(
+        has_walls,
+        jnp.int32(PHASE_WALLS),
+        jnp.where(needs_guards, jnp.int32(PHASE_SPAWN_DEF), jnp.int32(PHASE_PLAY)),
+    )
+    active_team = jnp.where(
+        has_walls | needs_guards, jnp.int32(TEAM_DEFEND), jnp.int32(TEAM_ATTACK)
+    )
+    # If zero walls, whole grid is already reachable
     reachable = jnp.ones((GRID_SIZE, GRID_SIZE), dtype=jnp.bool_)
 
     # Visibility is unused during setup phases (computed on transition into PHASE_PLAY).
-    vis = jnp.zeros((MAX_AGENTS, GRID_SIZE, GRID_SIZE), dtype=jnp.bool_)
-    zero_bool = jnp.zeros((GRID_SIZE, GRID_SIZE), dtype=jnp.bool_)
+    in_play_init = phase == PHASE_PLAY
+    init_vis = compute_all_visibility(grid, pos, facing, alive=alive)
+    vis = jnp.where(in_play_init, init_vis, jnp.zeros((MAX_AGENTS, GRID_SIZE, GRID_SIZE), dtype=jnp.bool_))
+    atk_cur_vis = jnp.any(vis[:MAX_ATTACKERS], axis=0)
+    def_cur_vis = jnp.any(vis[MAX_ATTACKERS:], axis=0)
+
     zero_f2d = jnp.zeros((GRID_SIZE, GRID_SIZE), dtype=jnp.float32)
-    atk_def_possible = jnp.zeros((MAX_DEFENDERS, GRID_SIZE, GRID_SIZE), dtype=jnp.bool_)
+    atk_explored = jnp.where(in_play_init, atk_cur_vis, zero_bool)
+    atk_vis_recency = jnp.where(in_play_init, atk_cur_vis.astype(jnp.float32), zero_f2d)
+    def_vis_recency = jnp.where(in_play_init, def_cur_vis.astype(jnp.float32), zero_f2d)
+
+    atk_def_possible = jnp.zeros((MAX_DEFENDERS, GRID_SIZE, GRID_SIZE), dtype=jnp.bool_).at[
+        0, vip_y, vip_x
+    ].set(True)
     def_atk_possible = jnp.where(
         atk_live_init[:, None, None],
         _IN_ATK_SPAWN_INNER[None, :, :],
         jnp.bool_(False),
     )
-    atk_enemy_heat = jnp.zeros((MAX_DEFENDERS, 4, GRID_SIZE, GRID_SIZE), dtype=jnp.float32)
+    atk_enemy_heat = jnp.zeros((MAX_DEFENDERS, 4, GRID_SIZE, GRID_SIZE), dtype=jnp.float32).at[
+        0, vip_f, vip_y, vip_x
+    ].set(1.0)
     def_enemy_heat = jnp.zeros((MAX_ATTACKERS, 4, GRID_SIZE, GRID_SIZE), dtype=jnp.float32)
 
     return EnvState(
         grid=grid,
+        wall_group=zero_bool,
         reachable=reachable,
-        atk_explored=zero_bool,
-        atk_vis_recency=zero_f2d,
-        def_vis_recency=zero_f2d,
+        atk_explored=atk_explored,
+        atk_vis_recency=atk_vis_recency,
+        def_vis_recency=def_vis_recency,
         atk_def_possible=atk_def_possible,
         def_atk_possible=def_atk_possible,
         atk_enemy_heat=atk_enemy_heat,
@@ -376,15 +427,14 @@ def reset(
         facing=facing,
         alive=alive,
         dead=dead,
-        stun=stun,
         fire_cd=fire_cd,
         team=_TEAM_IDS,
         n_attackers=n_atk,
         n_defenders=n_def,
-        active_team=jnp.int32(TEAM_ATTACK),
+        active_team=active_team,
         phase=phase,
         budget=budget,
-        def_placed=jnp.int32(0),
+        def_placed=jnp.int32(1),
         turn=jnp.int32(0),
         play_turn=jnp.int32(0),
         max_turns=jnp.int32(max_turns),
@@ -394,34 +444,40 @@ def reset(
     )
 
 
-def _apply_wall_batch(state: EnvState, wall_actions: jax.Array):
-    """Apply up to WALLS_PER_SETUP_TURN wall placements sequentially."""
-    vip_y = state.pos[VIP_INDEX, 0]
-    vip_x = state.pos[VIP_INDEX, 1]
-    vip_alive = state.alive[VIP_INDEX]
+def _apply_wall_stroke(state: EnvState, wall_action: jax.Array, new_group_flag: jax.Array):
+    """Apply a single wall placement with 8-adjacent wall-group stroke semantics."""
+    zero_b = jnp.zeros((GRID_SIZE, GRID_SIZE), dtype=jnp.bool_)
+    prev_bucket = active_wall_bucket(state.budget)
+    valid_all = valid_wall_cell_mask(state)
+    adj_mask = dilate_8(state.wall_group) & valid_all
+    has_active_group = jnp.any(state.wall_group) & jnp.any(adj_mask)
+    starts_new = (~has_active_group) | (new_group_flag != 0)
+    allowed_mask = jnp.where(starts_new, valid_all, adj_mask)
 
-    def body(carry, action_idx):
-        grid, budget = carry
-        py, px, tile_type, variant = decode_placement(action_idx)
-        py_c = jnp.clip(py, 0, GRID_SIZE - 1)
-        px_c = jnp.clip(px, 0, GRID_SIZE - 1)
-        var_c = jnp.clip(variant, 0, N_WALL_TYPES - 1)
-        bucket = _WALL_BUDGET_BUCKET[var_c]
+    py, px, tile_type, variant = decode_placement(wall_action)
+    py_c = jnp.clip(py, 0, GRID_SIZE - 1)
+    px_c = jnp.clip(px, 0, GRID_SIZE - 1)
+    var_c = jnp.clip(variant, 0, N_WALL_TYPES - 1)
+    bucket = _WALL_BUDGET_BUCKET[var_c]
 
-        in_range = (action_idx >= 0) & (action_idx < GRID_SIZE * GRID_SIZE * N_WALL_TYPES)
-        on_vip = vip_alive & (py_c == vip_y) & (px_c == vip_x)
-        cell_ok = (grid[py_c, px_c] == TILE_EMPTY) & (~_IN_ATK_SPAWN[py_c, px_c]) & (~on_vip)
-        budget_ok = budget[bucket] > 0
-        can_place = in_range & cell_ok & budget_ok
+    in_range = (wall_action >= 0) & (wall_action < GRID_SIZE * GRID_SIZE * N_WALL_TYPES)
+    cell_ok = allowed_mask[py_c, px_c]
+    budget_ok = (state.budget[bucket] > 0) & (bucket == prev_bucket)
+    can_place = in_range & cell_ok & budget_ok
 
-        grid = jnp.where(can_place, grid.at[py_c, px_c].set(tile_type), grid)
-        budget = jnp.where(can_place, budget.at[bucket].add(-1), budget)
-        return (grid, budget), None
+    grid = jnp.where(can_place, state.grid.at[py_c, px_c].set(tile_type), state.grid)
+    budget = jnp.where(can_place, state.budget.at[bucket].add(-1), state.budget)
 
-    (new_grid, new_budget), _ = jax.lax.scan(
-        body, (state.grid, state.budget), wall_actions
+    next_bucket = active_wall_bucket(budget)
+    bucket_changed = (next_bucket != prev_bucket) | (jnp.sum(budget) <= 0)
+    base_group = jnp.where(starts_new, zero_b, state.wall_group)
+    updated_group = base_group.at[py_c, px_c].set(True)
+    wall_group = jnp.where(
+        can_place,
+        jnp.where(bucket_changed, zero_b, updated_group),
+        state.wall_group,
     )
-    return new_grid, new_budget
+    return grid, budget, wall_group
 
 
 def _has_target_in_fire_ray(
@@ -578,7 +634,7 @@ def step(state: EnvState, actions: jax.Array) -> EnvState:
             - PHASE_PLACE_VIP: actions[0] is flat spawn index (cell * 4 + facing) for the VIP.
             - PHASE_WALLS: actions[:WALLS_PER_SETUP_TURN] are flat wall indices.
             - PHASE_SPAWN_DEF: actions[0] is flat spawn index (cell * 4 + facing) for a guard.
-            - PHASE_PLAY: actions are in 0..12; only active_team's living unstunned dudes act.
+            - PHASE_PLAY: actions are in 0..12; only active_team's living dudes act.
     """
     is_place_vip = state.phase == PHASE_PLACE_VIP
     is_walls = state.phase == PHASE_WALLS
@@ -618,7 +674,7 @@ def step(state: EnvState, actions: jax.Array) -> EnvState:
     v_next_team = jnp.where(can_place_vip, v_after_team, jnp.int32(TEAM_ATTACK))
 
     # --- 1. PHASE_WALLS ---
-    w_grid, w_budget = _apply_wall_batch(state, actions[:WALLS_PER_SETUP_TURN])
+    w_grid, w_budget, w_group = _apply_wall_stroke(state, actions[0], actions[1])
     walls_done = is_walls & (~state.done) & (jnp.sum(w_budget) <= 0)
     w_reachable = _maybe_compute_reachable(w_grid, state.reachable, walls_done)
     w_vip_y, w_vip_x = state.pos[VIP_INDEX, 0], state.pos[VIP_INDEX, 1]
@@ -674,10 +730,8 @@ def step(state: EnvState, actions: jax.Array) -> EnvState:
 
     # --- 3. PHASE_PLAY ---
     is_active_team = (state.team == state.active_team) & state.alive
-    was_stunned = is_active_team & (state.stun > 0)
-    can_act = is_active_team & (state.stun == 0)
-    # Decrement recovery/lockout and fire cooldown on the active team's turn
-    p_stun_dec = jnp.where(was_stunned, state.stun - 1, state.stun)
+    can_act = is_active_team
+    # Decrement fire cooldown on the active team's turn
     p_cd_dec = jnp.where(
         is_active_team & (state.fire_cd > 0), state.fire_cd - 1, state.fire_cd
     )
@@ -762,18 +816,12 @@ def step(state: EnvState, actions: jax.Array) -> EnvState:
         state.grid, p_pos, p_facing, p_alive_after_move, state.team, is_fire
     )
     p_dead = state.dead | (state.alive & (~p_alive))
-    # Asymmetric firing penalties (worse for Defense than Attack)
-    fire_stun_cost = jnp.where(
-        state.team == TEAM_DEFEND,
-        jnp.int32(DEF_FIRE_STUN),
-        jnp.int32(ATK_FIRE_STUN),
-    )
+    # Asymmetric firing cooldowns (worse for Defense than Attack)
     fire_cd_cost = jnp.where(
         state.team == TEAM_DEFEND,
         jnp.int32(DEF_FIRE_COOLDOWN),
         jnp.int32(ATK_FIRE_COOLDOWN),
     )
-    p_stun = jnp.where(did_fire, jnp.maximum(p_stun_dec, fire_stun_cost), p_stun_dec)
     p_fire_cd = jnp.where(did_fire, jnp.maximum(p_cd_dec, fire_cd_cost), p_cd_dec)
 
     p_play_turn = state.play_turn + 1
@@ -790,6 +838,7 @@ def step(state: EnvState, actions: jax.Array) -> EnvState:
 
     # --- Select active phase branch ---
     next_grid = jnp.where(is_walls, w_grid, state.grid)
+    next_wall_group = jnp.where(is_walls, w_group, state.wall_group)
     next_reachable = jnp.where(is_walls, w_reachable, state.reachable)
     next_pos = jnp.where(
         is_place_vip, v_pos, jnp.where(is_spawn, s_pos, jnp.where(is_play, p_pos, state.pos))
@@ -805,7 +854,6 @@ def step(state: EnvState, actions: jax.Array) -> EnvState:
         jnp.where(is_spawn, s_alive, jnp.where(is_play, p_alive, state.alive)),
     )
     next_dead = jnp.where(is_play, p_dead, state.dead)
-    next_stun = jnp.where(is_play, p_stun, state.stun)
     next_fire_cd = jnp.where(is_play, p_fire_cd, state.fire_cd)
     next_active_team = jnp.where(
         is_place_vip,
@@ -921,6 +969,7 @@ def step(state: EnvState, actions: jax.Array) -> EnvState:
     already_done = state.done
     return EnvState(
         grid=jnp.where(already_done, state.grid, next_grid),
+        wall_group=jnp.where(already_done, state.wall_group, next_wall_group),
         reachable=jnp.where(already_done, state.reachable, next_reachable),
         atk_explored=jnp.where(already_done, state.atk_explored, next_atk_explored),
         atk_vis_recency=jnp.where(already_done, state.atk_vis_recency, next_atk_vis_recency),
@@ -933,7 +982,6 @@ def step(state: EnvState, actions: jax.Array) -> EnvState:
         facing=jnp.where(already_done, state.facing, next_facing),
         alive=jnp.where(already_done, state.alive, next_alive),
         dead=jnp.where(already_done, state.dead, next_dead),
-        stun=jnp.where(already_done, state.stun, next_stun),
         fire_cd=jnp.where(already_done, state.fire_cd, next_fire_cd),
         team=state.team,
         n_attackers=state.n_attackers,
@@ -990,3 +1038,98 @@ def auto_reset_step(
     )
     carry_state = jax.tree.map(lambda f, n: jnp.where(done, f, n), fresh, next_state)
     return carry_state, done, winner, final_play_turn, sealed_forfeit
+
+
+def clone_setup_for_playout(state: EnvState, key: jax.Array) -> EnvState:
+    """Re-randomize living attackers' spawn positions & facings on a post-setup EnvState.
+
+    Preserves the exact built grid, VIP, and guard positions/facings while giving each
+    reused playout fresh initial attacker placement, vision, exploration, and belief state.
+    If the setup already forfeited (state.done == True), returns state unchanged.
+    """
+    k_atk, k_face = jax.random.split(key, 2)
+    atk_live = state.alive[:MAX_ATTACKERS]
+
+    inner = SPAWN_SIZE - 2
+    _, atk_idx = jax.lax.top_k(jax.random.uniform(k_atk, (inner * inner,)), MAX_ATTACKERS)
+    atk_spawn_pos = jnp.stack([1 + atk_idx // inner, 1 + atk_idx % inner], axis=-1).astype(
+        jnp.int32
+    )
+    new_atk_pos = jnp.where(
+        atk_live[:, None],
+        atk_spawn_pos,
+        jnp.zeros((MAX_ATTACKERS, 2), dtype=jnp.int32),
+    )
+    new_pos = state.pos.at[:MAX_ATTACKERS].set(new_atk_pos)
+    new_atk_face = jax.random.randint(k_face, (MAX_ATTACKERS,), 0, 4, dtype=jnp.int32)
+    new_facing = state.facing.at[:MAX_ATTACKERS].set(new_atk_face)
+
+    new_vis = compute_all_visibility(state.grid, new_pos, new_facing, alive=state.alive)
+    atk_cur_vis = jnp.any(new_vis[:MAX_ATTACKERS], axis=0)
+    def_cur_vis = jnp.any(new_vis[MAX_ATTACKERS:], axis=0)
+
+    new_atk_explored = atk_cur_vis
+    new_atk_rec = atk_cur_vis.astype(jnp.float32)
+    new_def_rec = def_cur_vis.astype(jnp.float32)
+
+    known_passable = ~(new_atk_explored & (state.grid != TILE_EMPTY))
+    full_passable = state.grid == TILE_EMPTY
+
+    vip_y, vip_x, vip_f = new_pos[VIP_INDEX, 0], new_pos[VIP_INDEX, 1], new_facing[VIP_INDEX]
+    zero_b = jnp.zeros((GRID_SIZE, GRID_SIZE), dtype=jnp.bool_)
+    vip_exact_2d = zero_b.at[vip_y, vip_x].set(state.alive[VIP_INDEX])
+    atk_poss_base = _DEF_GUARD_INIT_MASK.at[0].set(vip_exact_2d)
+    new_atk_def_possible = _update_per_dude_possible(
+        atk_poss_base,
+        jnp.bool_(False),
+        known_passable,
+        atk_cur_vis,
+        new_pos[MAX_ATTACKERS:],
+        state.alive[MAX_ATTACKERS:],
+    )
+    def_poss_base = jnp.where(
+        atk_live[:, None, None], _IN_ATK_SPAWN_INNER[None, :, :], jnp.bool_(False)
+    )
+    new_def_atk_possible = _update_per_dude_possible(
+        def_poss_base,
+        jnp.bool_(False),
+        full_passable,
+        def_cur_vis,
+        new_pos[:MAX_ATTACKERS],
+        state.alive[:MAX_ATTACKERS],
+    )
+
+    vip_init_heat = jnp.zeros((4, GRID_SIZE, GRID_SIZE), dtype=jnp.float32).at[
+        vip_f, vip_y, vip_x
+    ].set(state.alive[VIP_INDEX].astype(jnp.float32))
+    atk_heat_base = jnp.zeros_like(state.atk_enemy_heat).at[0].set(vip_init_heat)
+    new_atk_enemy_heat = _update_per_dude_heat(
+        atk_heat_base,
+        atk_cur_vis,
+        new_pos[MAX_ATTACKERS:],
+        new_facing[MAX_ATTACKERS:],
+        state.alive[MAX_ATTACKERS:],
+        jnp.float32(1.0),
+    )
+    new_def_enemy_heat = _update_per_dude_heat(
+        jnp.zeros_like(state.def_enemy_heat),
+        def_cur_vis,
+        new_pos[:MAX_ATTACKERS],
+        new_facing[:MAX_ATTACKERS],
+        state.alive[:MAX_ATTACKERS],
+        jnp.float32(1.0),
+    )
+
+    cloned = state._replace(
+        pos=new_pos,
+        facing=new_facing,
+        vis=new_vis,
+        atk_explored=new_atk_explored,
+        atk_vis_recency=new_atk_rec,
+        def_vis_recency=new_def_rec,
+        atk_def_possible=new_atk_def_possible,
+        def_atk_possible=new_def_atk_possible,
+        atk_enemy_heat=new_atk_enemy_heat,
+        def_enemy_heat=new_def_enemy_heat,
+    )
+    return jax.tree.map(lambda o, c: jnp.where(state.done, o, c), state, cloned)

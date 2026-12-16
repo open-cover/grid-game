@@ -78,7 +78,6 @@ def _pack_frame(state, last_actions=None, prev_phase=None, prev_def_placed=None)
     pos = np.asarray(jax.device_get(state.pos), dtype=np.int32).tolist()
     facing = np.asarray(jax.device_get(state.facing), dtype=np.int32).tolist()
     alive = np.asarray(jax.device_get(state.alive), dtype=np.bool_).tolist()
-    stun = np.asarray(jax.device_get(state.stun), dtype=np.int32).tolist()
     budget = np.asarray(jax.device_get(state.budget), dtype=np.int32).tolist()
     grid_u8 = np.asarray(jax.device_get(state.grid), dtype=np.uint8)
     grid_b64 = base64.b64encode(grid_u8.tobytes()).decode("ascii")
@@ -132,7 +131,6 @@ def _pack_frame(state, last_actions=None, prev_phase=None, prev_def_placed=None)
         "pos": pos,
         "facing": facing,
         "alive": alive,
-        "stun": stun,
         "last_actions": last_actions_list,
         "last_placed": last_placed,
         "last_spawned": last_spawned,

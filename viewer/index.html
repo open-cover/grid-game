@@ -303,7 +303,6 @@
         <div class="leg-item"><span style="color:#4da3ff; font-family:monospace; font-size:15px; line-height:1;">&#x263A;&#xFE0E;</span>Attacker</div>
         <div class="leg-item"><span style="color:#ff5c6c; font-family:monospace; font-size:15px; line-height:1;">&#x263A;&#xFE0E;</span>Def Guard</div>
         <div class="leg-item"><span style="color:#facc15; font-family:monospace; font-size:15px; line-height:1;">&#x263A;&#xFE0E;</span>Def VIP</div>
-        <div class="leg-item"><span class="swatch" style="background:transparent; border:2px solid #38e8ff; border-radius:50%;"></span>Stunned</div>
       </div>
       <div class="hint">
         Shortcuts: <b>←</b> Prev · <b>→</b> / <b>Space</b> Next (Manual) · <b>A</b> Toggle Auto/Manual
@@ -526,9 +525,7 @@ function updateSelectedInfo() {
   const label = isAtk ? `Attacker #${selectedAgent}` : (isVip ? "Def VIP" : `Def Guard #${selectedAgent - meta.n_attackers}`);
   const [y, x] = currentFrame.pos[selectedAgent];
   const f = DIR_NAMES[currentFrame.facing[selectedAgent]];
-  const status = !currentFrame.alive[selectedAgent]
-    ? "DEAD"
-    : (currentFrame.stun[selectedAgent] > 0 ? `STUN(${currentFrame.stun[selectedAgent]})` : "OK");
+  const status = !currentFrame.alive[selectedAgent] ? "DEAD" : "OK";
   const lastAct = currentFrame.last_actions ? ACTION_NAMES[currentFrame.last_actions[selectedAgent]] : "—";
   el.innerHTML =
     `<b>${label}</b> [${status}] · ` +
@@ -930,15 +927,6 @@ function render() {
       ctx.arc(cx, cy, r + 4, 0, Math.PI * 2);
       ctx.strokeStyle = "#fad755";
       ctx.lineWidth = 2;
-      ctx.stroke();
-    }
-
-    // Stunned ring
-    if (currentFrame.stun[a] > 0) {
-      ctx.beginPath();
-      ctx.arc(cx, cy, r + 2.5, 0, Math.PI * 2);
-      ctx.strokeStyle = "#38e8ff";
-      ctx.lineWidth = 2.2;
       ctx.stroke();
     }
 

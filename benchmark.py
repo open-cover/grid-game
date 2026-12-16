@@ -35,24 +35,18 @@ def _random_actions(state, key):
 
     play_acts = jax.random.randint(k_play, (N_AGENTS,), 0, N_ACTIONS, dtype=jnp.int32)
 
-    # Random valid wall batch
+    # Random valid 1-wall stroke action (start new group for benchmark)
     w_mask = valid_wall_cell_mask(state).reshape(-1)
     w_scores = jnp.where(w_mask, jax.random.uniform(k_wall, w_mask.shape), -1.0)
-    _, top_cells = jax.lax.top_k(w_scores, WALLS_PER_SETUP_TURN)
-    rand_dirs = jax.random.randint(k_dir, (WALLS_PER_SETUP_TURN,), 0, 4, dtype=jnp.int32)
+    top_cell = jnp.argmax(w_scores).astype(jnp.int32)
+    rand_dir = jax.random.randint(k_dir, (), 0, 4, dtype=jnp.int32)
     bucket = active_wall_bucket(state.budget)
-    variants = jnp.where(
+    variant = jnp.where(
         bucket == 0,
-        jnp.zeros((WALLS_PER_SETUP_TURN,), dtype=jnp.int32),
-        jnp.where(
-            bucket == 1,
-            jnp.ones((WALLS_PER_SETUP_TURN,), dtype=jnp.int32),
-            2 + rand_dirs,
-        ),
+        jnp.int32(0),
+        jnp.where(bucket == 1, jnp.int32(1), jnp.int32(2) + rand_dir),
     )
-    wall_acts = zeros.at[:WALLS_PER_SETUP_TURN].set(
-        top_cells.astype(jnp.int32) * N_WALL_TYPES + variants
-    )
+    wall_acts = zeros.at[0].set(top_cell * N_WALL_TYPES + variant).at[1].set(jnp.int32(1))
 
     # Random valid VIP or defender spawn
     is_place_vip = state.phase == PHASE_PLACE_VIP

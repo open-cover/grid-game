@@ -41,8 +41,6 @@ N_ACTIONS = 13
 # Asymmetric combat parameters
 FIRE_RANGE = 3        # Cardinal ray length in cells (hits hallway from 2-deep alcove)
 ALLIES_BLOCK_FIRE = False  # If True, living teammates block shots (never friendly fire)
-ATK_FIRE_STUN = 0     # Attacker recovery turns after firing (stays mobile)
-DEF_FIRE_STUN = 1     # Defender guard recovery turns after firing (anti-camp / tradeable)
 ATK_FIRE_COOLDOWN = 1 # Attacker turns before firing again
 DEF_FIRE_COOLDOWN = 2 # Defender guard turns before firing again
 HEATMAP_DECAY = 0.85  # Per-turn decay for shared team last-seen enemy heatmaps
@@ -70,15 +68,19 @@ WINNER_NONE = -1
 WINNER_ATTACK = 0
 WINNER_DEFEND = 1
 
-# Maze-scale per-type wall budgets (all multiples of WALLS_PER_SETUP_TURN)
-WALLS_PER_SETUP_TURN = 4
+# Maze-scale per-type wall budgets (1 wall per setup turn with 8-adjacent wall-group strokes)
+WALLS_PER_SETUP_TURN = 1
 BUDGET_OPAQUE = 144
 BUDGET_GLASS_2WAY = 24
 BUDGET_ONEWAY = 12
 WALL_BUDGET = (BUDGET_OPAQUE, BUDGET_GLASS_2WAY, BUDGET_ONEWAY)
 TOTAL_WALL_BUDGET = BUDGET_OPAQUE + BUDGET_GLASS_2WAY + BUDGET_ONEWAY
 WALL_SETUP_TURNS = TOTAL_WALL_BUDGET // WALLS_PER_SETUP_TURN
-TOTAL_SETUP_TURNS = 1 + WALL_SETUP_TURNS + (N_DEFENDERS - 1)  # 1 VIP + walls + guards
+TOTAL_SETUP_TURNS = WALL_SETUP_TURNS + (MAX_DEFENDERS - 1)  # walls + guards (VIP is random in reset)
+
+# Dedicated setup net & map reuse defaults
+SETUP_REUSE = 4                   # Independent playouts per built defense setup
+SETUP_NEW_GROUP_MAGNET_P = 0.15   # Magnet prior for starting a new wall stroke (~6.7 cell mean length)
 
 # Reachability flood-fill iterations (covers winding mazes on 30x30)
 FLOOD_FILL_STEPS = 250
@@ -91,7 +93,8 @@ VISION_RADIUS = 10
 FOV_HALF_ANGLE_DEG = 18.0  # 36-degree total cone (tight tactical FOV; rewards movement)
 NUM_RAYS = 29
 
-# Policy defaults (lightweight for laptop RAM; scale up on 4090)
-PATCH_SIZE = 5  # 30x30 -> 6x6 = 36 spatial tokens
+# Pure-spatial U-Net + 2D-RoPE Transformer defaults
+PATCH_SIZE = 3  # 30x30 -> 10x10 = 100 global spatial tokens
 EMBED_DIM = 32
 NUM_HEADS = 4
+FINE_CHANNELS = 16
