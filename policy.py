@@ -24,9 +24,9 @@ from config import (
     GRID_SIZE,
     SPAWN_SIZE,
     VIP_SPAWN_MIN_DIST,
-    N_ATTACKERS,
-    N_DEFENDERS,
-    N_AGENTS,
+    MAX_ATTACKERS,
+    MAX_DEFENDERS,
+    MAX_AGENTS,
     DIR_DY,
     DIR_DX,
     N_MOVE_DIRS,
@@ -65,14 +65,24 @@ from env import (
 )
 
 # Attack network input dimensions
-ATK_OBS_CHANNELS = 19  # vis, explored, recency, 6 known walls, ally, guard_heat, vip_heat, vip_possible, atk_spawn, vip_place_mask, 4 live enemy facing
-ATK_ENTITY_DIM = 9     # [y/H, x/W, one_hot(facing, 4), is_alive, is_stunned, fire_cd_frac]
-ATK_CONTEXT_DIM = 4    # [is_place_vip, is_play, play_turn_frac, enemy_alive_frac]
+# Spatial: vis, explored, recency, 6 known walls, atk_spawn, vip_place_mask (11)
+#        + ally_live (MAX_ATTACKERS * 4)
+#        + enemy_heat (MAX_DEFENDERS * 4, ch 0=VIP)
+#        + enemy_possible (MAX_DEFENDERS, ch 0=VIP)
+#        + enemy_dead (MAX_DEFENDERS, ch 0=VIP)
+ATK_OBS_CHANNELS = 11 + 4 * MAX_ATTACKERS + 6 * MAX_DEFENDERS
+ATK_ENTITY_DIM = 10 + MAX_ATTACKERS  # [y/H, x/W, one_hot(facing,4), alive, dead, stunned, cd_frac, one_hot(id)]
+ATK_CONTEXT_DIM = 3                  # [is_place_vip, is_play, play_turn_frac]
 
 # Defense network input dimensions
-DEF_OBS_CHANNELS = 17  # vis, recency, 6 full walls, vip_map, guard_map, enemy_heat, atk_spawn, reachable, 4 live enemy facing
-DEF_ENTITY_DIM = 10    # [y/H, x/W, one_hot(facing, 4), is_alive, is_vip, is_stunned, fire_cd_frac]
-DEF_CONTEXT_DIM = 9    # [one_hot(def_phase, 3), budget_frac(3), def_placed_frac, play_turn_frac, enemy_alive_frac]
+# Spatial: vis, recency, 6 full walls, atk_spawn, reachable (10)
+#        + ally_live (MAX_DEFENDERS * 4, ch 0=VIP)
+#        + enemy_heat (MAX_ATTACKERS * 4)
+#        + enemy_possible (MAX_ATTACKERS)
+#        + enemy_dead (MAX_ATTACKERS)
+DEF_OBS_CHANNELS = 10 + 4 * MAX_DEFENDERS + 6 * MAX_ATTACKERS
+DEF_ENTITY_DIM = 11 + MAX_DEFENDERS  # [y/H, x/W, one_hot(facing,4), alive, dead, is_vip, stunned, cd_frac, one_hot(id)]
+DEF_CONTEXT_DIM = 8                  # [one_hot(def_phase,3), budget_frac(3), def_placed_frac, play_turn_frac]
 
 NUM_PATCHES = (GRID_SIZE // PATCH_SIZE) ** 2  # 36
 _ATK_MAX_FIRE_CD = float(max(1, ATK_FIRE_COOLDOWN))
@@ -90,10 +100,11 @@ _BUDGET_NORM = jnp.array(
     dtype=jnp.float32,
 )
 _DEF_IS_VIP = (
-    jnp.arange(N_DEFENDERS, dtype=jnp.int32) == (VIP_INDEX - N_ATTACKERS)
+    jnp.arange(MAX_DEFENDERS, dtype=jnp.int32) == (VIP_INDEX - MAX_ATTACKERS)
 ).astype(jnp.float32)
-_DEF_IS_VIP_BOOL = jnp.arange(N_DEFENDERS, dtype=jnp.int32) == (VIP_INDEX - N_ATTACKERS)
-_FACE_BITS = jnp.array([1, 2, 4, 8], dtype=jnp.uint8)
+_DEF_IS_VIP_BOOL = jnp.arange(MAX_DEFENDERS, dtype=jnp.int32) == (VIP_INDEX - MAX_ATTACKERS)
+_ATK_ID_OH = jnp.eye(MAX_ATTACKERS, dtype=jnp.float32)
+_DEF_ID_OH = jnp.eye(MAX_DEFENDERS, dtype=jnp.float32)
 _BIT_WEIGHTS = jnp.uint32(1) << jnp.arange(GRID_SIZE, dtype=jnp.uint32)
 _DIR_DY = jnp.array(DIR_DY, dtype=jnp.int32)
 _DIR_DX = jnp.array(DIR_DX, dtype=jnp.int32)
@@ -114,13 +125,13 @@ _MAG_HIER_NOFIRE_LP = jnp.array(
 
 
 def _pack_bool_grid(mask: jax.Array) -> jax.Array:
-    """Pack (30, 30) bool grid into (30,) uint32 row bitmask (7.5x smaller)."""
-    return jnp.sum(mask.astype(jnp.uint32) * _BIT_WEIGHTS[None, :], axis=1)
+    """Pack (..., 30, 30) bool grid into (..., 30) uint32 row bitmask (7.5x smaller)."""
+    return jnp.sum(mask.astype(jnp.uint32) * _BIT_WEIGHTS, axis=-1)
 
 
 def _unpack_bool_grid(bits: jax.Array) -> jax.Array:
-    """Unpack (30,) uint32 row bitmask -> (30, 30) bool grid."""
-    return (bits[:, None] & _BIT_WEIGHTS[None, :]) != 0
+    """Unpack (..., 30) uint32 row bitmask -> (..., 30, 30) bool grid."""
+    return (bits[..., None] & _BIT_WEIGHTS) != 0
 
 
 def _pack_u8_unit(x: jax.Array) -> jax.Array:
@@ -151,68 +162,55 @@ NET_SIZES: dict[str, NetConfig] = {
 
 
 class AtkObs(NamedTuple):
-    """Information-hygienic compact Attack observation (~4.9 KB).
+    """Information-hygienic compact Attack observation.
 
-    Contains ZERO unexplored walls and ZERO unseen defender positions/facings.
+    Contains ZERO unexplored walls and ZERO unseen living defender positions/facings.
     """
 
-    known_grid: jax.Array         # (H, W) uint8 (masked by atk_explored)
-    team_vis_bits: jax.Array      # (H,) uint32 row-packed bool
-    atk_explored_bits: jax.Array  # (H,) uint32 row-packed bool
-    vis_recency: jax.Array        # (H, W) uint8 quantized [0, 1]
-    enemy_heat: jax.Array         # (H, W) uint8 quantized [0, 1] (non-VIP guards + gunfire)
-    vip_heat: jax.Array           # (H, W) uint8 quantized [0, 1] (initial VIP + last-seen VIP)
-    vip_possible_bits: jax.Array  # (H,) uint32 row-packed bool (sound VIP belief mask)
-    enemy_face: jax.Array         # (H, W) uint8 4-bit bitmask of currently visible enemies' facing
-    ally_pos: jax.Array           # (4, 2) int8
-    ally_facing: jax.Array        # (4,) int8
-    ally_alive: jax.Array         # (4,) bool
-    ally_stun: jax.Array          # (4,) int8
-    ally_cd: jax.Array            # (4,) int8
-    enemy_alive_count: jax.Array  # () int8 (public count of living defenders)
-    phase: jax.Array              # () int8
-    play_turn: jax.Array          # () int16
-    max_turns: jax.Array          # () int16
+    known_grid: jax.Array           # (H, W) uint8 (masked by atk_explored)
+    team_vis_bits: jax.Array        # (H,) uint32 row-packed bool
+    atk_explored_bits: jax.Array    # (H,) uint32 row-packed bool
+    vis_recency: jax.Array          # (H, W) uint8 quantized [0, 1]
+    enemy_heat: jax.Array           # (MAX_DEFENDERS, 4, H, W) uint8 quantized [0, 1] (ch 0=VIP)
+    enemy_possible_bits: jax.Array  # (MAX_DEFENDERS, H) uint32 row-packed bool (ch 0=VIP)
+    enemy_dead: jax.Array           # (MAX_DEFENDERS,) bool (public: killed or pre-killed)
+    enemy_dead_pos: jax.Array       # (MAX_DEFENDERS, 2) int8 (0 for living; death cell or [0,0] for dead)
+    ally_pos: jax.Array             # (MAX_ATTACKERS, 2) int8
+    ally_facing: jax.Array          # (MAX_ATTACKERS,) int8
+    ally_alive: jax.Array           # (MAX_ATTACKERS,) bool
+    ally_dead: jax.Array            # (MAX_ATTACKERS,) bool
+    ally_stun: jax.Array            # (MAX_ATTACKERS,) int8
+    ally_cd: jax.Array              # (MAX_ATTACKERS,) int8
+    phase: jax.Array                # () int8
+    play_turn: jax.Array            # () int16
+    max_turns: jax.Array            # () int16
 
 
 class DefObs(NamedTuple):
-    """Information-hygienic compact Defense observation (~3.9 KB).
+    """Information-hygienic compact Defense observation.
 
-    Contains ZERO unseen attacker positions/facings and ZERO Attack belief/exploration state.
+    Contains ZERO unseen living attacker positions/facings and ZERO Attack belief/exploration state.
     """
 
-    grid: jax.Array               # (H, W) uint8 (full wall layout built by Defense)
-    team_vis_bits: jax.Array      # (H,) uint32 row-packed bool
-    vis_recency: jax.Array        # (H, W) uint8 quantized [0, 1]
-    enemy_heat: jax.Array         # (H, W) uint8 quantized [0, 1] (last-seen Attackers + gunfire)
-    enemy_face: jax.Array         # (H, W) uint8 4-bit bitmask of currently visible Attackers' facing
-    reachable_bits: jax.Array     # (H,) uint32 row-packed bool (valid during PHASE_SPAWN_DEF)
-    ally_pos: jax.Array           # (4, 2) int8 (slot 0 = VIP, slots 1..3 = Guards)
-    ally_facing: jax.Array        # (4,) int8
-    ally_alive: jax.Array         # (4,) bool
-    ally_stun: jax.Array          # (4,) int8
-    ally_cd: jax.Array            # (4,) int8
-    enemy_alive_count: jax.Array  # () int8 (public count of living attackers)
-    phase: jax.Array              # () int8
-    budget: jax.Array             # (3,) int16
-    def_placed: jax.Array         # () int8
-    play_turn: jax.Array          # () int16
-    max_turns: jax.Array          # () int16
-
-
-def _pack_visible_enemy_facing(
-    enemy_pos: jax.Array,
-    enemy_facing: jax.Array,
-    enemy_alive: jax.Array,
-    team_vis: jax.Array,
-    in_play: jax.Array,
-) -> jax.Array:
-    """Return (H, W) uint8 4-bit bitmask of currently visible living enemies' facings."""
-    live_vis = enemy_alive & team_vis[enemy_pos[:, 0], enemy_pos[:, 1]] & in_play
-    bits = jnp.where(live_vis, _FACE_BITS[enemy_facing], jnp.uint8(0))
-    face_map = jnp.zeros((GRID_SIZE, GRID_SIZE), dtype=jnp.uint8)
-    # Bitwise-OR via scatter-or (at most 1 agent per cell, so max/add/or are identical)
-    return face_map.at[enemy_pos[:, 0], enemy_pos[:, 1]].max(bits)
+    grid: jax.Array                 # (H, W) uint8 (full wall layout built by Defense)
+    team_vis_bits: jax.Array        # (H,) uint32 row-packed bool
+    vis_recency: jax.Array          # (H, W) uint8 quantized [0, 1]
+    enemy_heat: jax.Array           # (MAX_ATTACKERS, 4, H, W) uint8 quantized [0, 1]
+    enemy_possible_bits: jax.Array  # (MAX_ATTACKERS, H) uint32 row-packed bool
+    enemy_dead: jax.Array           # (MAX_ATTACKERS,) bool (public: killed or pre-killed)
+    enemy_dead_pos: jax.Array       # (MAX_ATTACKERS, 2) int8 (0 for living; death cell or [0,0] for dead)
+    reachable_bits: jax.Array       # (H,) uint32 row-packed bool (valid during PHASE_SPAWN_DEF)
+    ally_pos: jax.Array             # (MAX_DEFENDERS, 2) int8 (slot 0=VIP, slots 1..=Guards)
+    ally_facing: jax.Array          # (MAX_DEFENDERS,) int8
+    ally_alive: jax.Array           # (MAX_DEFENDERS,) bool
+    ally_dead: jax.Array            # (MAX_DEFENDERS,) bool
+    ally_stun: jax.Array            # (MAX_DEFENDERS,) int8
+    ally_cd: jax.Array              # (MAX_DEFENDERS,) int8
+    phase: jax.Array                # () int8
+    budget: jax.Array               # (3,) int16
+    def_placed: jax.Array           # () int8
+    play_turn: jax.Array            # () int16
+    max_turns: jax.Array            # () int16
 
 
 def extract_atk_obs(state: EnvState) -> AtkObs:
@@ -221,34 +219,35 @@ def extract_atk_obs(state: EnvState) -> AtkObs:
     zero_b = jnp.zeros((GRID_SIZE, GRID_SIZE), dtype=jnp.bool_)
     zero_u8 = jnp.zeros((GRID_SIZE, GRID_SIZE), dtype=jnp.uint8)
     zero_bits = jnp.zeros((GRID_SIZE,), dtype=jnp.uint32)
+    zero_heat = jnp.zeros((MAX_DEFENDERS, 4, GRID_SIZE, GRID_SIZE), dtype=jnp.uint8)
+    zero_poss = jnp.zeros((MAX_DEFENDERS, GRID_SIZE), dtype=jnp.uint32)
 
-    atk_vis = jnp.where(in_play, jnp.any(state.vis[:N_ATTACKERS], axis=0), zero_b)
+    atk_vis = jnp.where(in_play, jnp.any(state.vis[:MAX_ATTACKERS], axis=0), zero_b)
     atk_explored = jnp.where(in_play, state.atk_explored, zero_b)
     known_grid = jnp.where(atk_explored, state.grid, jnp.uint8(TILE_EMPTY))
 
-    enemy_face = _pack_visible_enemy_facing(
-        state.pos[N_ATTACKERS:],
-        state.facing[N_ATTACKERS:],
-        state.alive[N_ATTACKERS:],
-        atk_vis,
-        in_play,
-    )
+    def_dead = state.dead[MAX_ATTACKERS:]
+    def_dead_pos = jnp.where(
+        def_dead[:, None], state.pos[MAX_ATTACKERS:], jnp.int32(0)
+    ).astype(jnp.int8)
 
     return AtkObs(
         known_grid=known_grid,
         team_vis_bits=jnp.where(in_play, _pack_bool_grid(atk_vis), zero_bits),
         atk_explored_bits=jnp.where(in_play, _pack_bool_grid(atk_explored), zero_bits),
         vis_recency=jnp.where(in_play, _pack_u8_unit(state.atk_vis_recency), zero_u8),
-        enemy_heat=jnp.where(in_play, _pack_u8_unit(state.atk_enemy_heat), zero_u8),
-        vip_heat=jnp.where(in_play, _pack_u8_unit(state.atk_vip_heat), zero_u8),
-        vip_possible_bits=jnp.where(in_play, _pack_bool_grid(state.atk_vip_possible), zero_bits),
-        enemy_face=enemy_face,
-        ally_pos=state.pos[:N_ATTACKERS].astype(jnp.int8),
-        ally_facing=state.facing[:N_ATTACKERS].astype(jnp.int8),
-        ally_alive=state.alive[:N_ATTACKERS],
-        ally_stun=state.stun[:N_ATTACKERS].astype(jnp.int8),
-        ally_cd=state.fire_cd[:N_ATTACKERS].astype(jnp.int8),
-        enemy_alive_count=jnp.sum(state.alive[N_ATTACKERS:]).astype(jnp.int8),
+        enemy_heat=jnp.where(in_play, _pack_u8_unit(state.atk_enemy_heat), zero_heat),
+        enemy_possible_bits=jnp.where(
+            in_play, _pack_bool_grid(state.atk_def_possible), zero_poss
+        ),
+        enemy_dead=def_dead,
+        enemy_dead_pos=def_dead_pos,
+        ally_pos=state.pos[:MAX_ATTACKERS].astype(jnp.int8),
+        ally_facing=state.facing[:MAX_ATTACKERS].astype(jnp.int8),
+        ally_alive=state.alive[:MAX_ATTACKERS],
+        ally_dead=state.dead[:MAX_ATTACKERS],
+        ally_stun=state.stun[:MAX_ATTACKERS].astype(jnp.int8),
+        ally_cd=state.fire_cd[:MAX_ATTACKERS].astype(jnp.int8),
         phase=state.phase.astype(jnp.int8),
         play_turn=state.play_turn.astype(jnp.int16),
         max_turns=state.max_turns.astype(jnp.int16),
@@ -262,29 +261,33 @@ def extract_def_obs(state: EnvState) -> DefObs:
     zero_b = jnp.zeros((GRID_SIZE, GRID_SIZE), dtype=jnp.bool_)
     zero_u8 = jnp.zeros((GRID_SIZE, GRID_SIZE), dtype=jnp.uint8)
     zero_bits = jnp.zeros((GRID_SIZE,), dtype=jnp.uint32)
+    zero_heat = jnp.zeros((MAX_ATTACKERS, 4, GRID_SIZE, GRID_SIZE), dtype=jnp.uint8)
+    zero_poss = jnp.zeros((MAX_ATTACKERS, GRID_SIZE), dtype=jnp.uint32)
 
-    def_vis = jnp.where(in_play, jnp.any(state.vis[N_ATTACKERS:], axis=0), zero_b)
-    enemy_face = _pack_visible_enemy_facing(
-        state.pos[:N_ATTACKERS],
-        state.facing[:N_ATTACKERS],
-        state.alive[:N_ATTACKERS],
-        def_vis,
-        in_play,
-    )
+    def_vis = jnp.where(in_play, jnp.any(state.vis[MAX_ATTACKERS:], axis=0), zero_b)
+
+    atk_dead = state.dead[:MAX_ATTACKERS]
+    atk_dead_pos = jnp.where(
+        atk_dead[:, None], state.pos[:MAX_ATTACKERS], jnp.int32(0)
+    ).astype(jnp.int8)
 
     return DefObs(
         grid=state.grid,
         team_vis_bits=jnp.where(in_play, _pack_bool_grid(def_vis), zero_bits),
         vis_recency=jnp.where(in_play, _pack_u8_unit(state.def_vis_recency), zero_u8),
-        enemy_heat=jnp.where(in_play, _pack_u8_unit(state.def_enemy_heat), zero_u8),
-        enemy_face=enemy_face,
+        enemy_heat=jnp.where(in_play, _pack_u8_unit(state.def_enemy_heat), zero_heat),
+        enemy_possible_bits=jnp.where(
+            in_play, _pack_bool_grid(state.def_atk_possible), zero_poss
+        ),
+        enemy_dead=atk_dead,
+        enemy_dead_pos=atk_dead_pos,
         reachable_bits=jnp.where(is_spawn, _pack_bool_grid(state.reachable), zero_bits),
-        ally_pos=state.pos[N_ATTACKERS:].astype(jnp.int8),
-        ally_facing=state.facing[N_ATTACKERS:].astype(jnp.int8),
-        ally_alive=state.alive[N_ATTACKERS:],
-        ally_stun=state.stun[N_ATTACKERS:].astype(jnp.int8),
-        ally_cd=state.fire_cd[N_ATTACKERS:].astype(jnp.int8),
-        enemy_alive_count=jnp.sum(state.alive[:N_ATTACKERS]).astype(jnp.int8),
+        ally_pos=state.pos[MAX_ATTACKERS:].astype(jnp.int8),
+        ally_facing=state.facing[MAX_ATTACKERS:].astype(jnp.int8),
+        ally_alive=state.alive[MAX_ATTACKERS:],
+        ally_dead=state.dead[MAX_ATTACKERS:],
+        ally_stun=state.stun[MAX_ATTACKERS:].astype(jnp.int8),
+        ally_cd=state.fire_cd[MAX_ATTACKERS:].astype(jnp.int8),
         phase=state.phase.astype(jnp.int8),
         budget=state.budget.astype(jnp.int16),
         def_placed=state.def_placed.astype(jnp.int8),
@@ -293,25 +296,36 @@ def extract_def_obs(state: EnvState) -> DefObs:
     )
 
 
-def _unpack_face_bits(face_bits: jax.Array):
-    """(H, W) uint8 bitmask -> 4 float32 (H, W) planes."""
-    return (
-        ((face_bits & jnp.uint8(1)) != 0).astype(jnp.float32),
-        ((face_bits & jnp.uint8(2)) != 0).astype(jnp.float32),
-        ((face_bits & jnp.uint8(4)) != 0).astype(jnp.float32),
-        ((face_bits & jnp.uint8(8)) != 0).astype(jnp.float32),
-    )
+def _build_ally_live_planes(
+    ally_pos: jax.Array, ally_facing: jax.Array, ally_alive: jax.Array
+) -> jax.Array:
+    """Return (K * 4, H, W) float32 one-hot (identity x facing x cell) for living allies."""
+    k = ally_pos.shape[0]
+    idx = jnp.arange(k, dtype=jnp.int32)
+    pos = ally_pos.astype(jnp.int32)
+    fac = ally_facing.astype(jnp.int32)
+    planes = jnp.zeros((k, 4, GRID_SIZE, GRID_SIZE), dtype=jnp.float32)
+    planes = planes.at[idx, fac, pos[:, 0], pos[:, 1]].set(ally_alive.astype(jnp.float32))
+    return planes.reshape(k * 4, GRID_SIZE, GRID_SIZE)
+
+
+def _build_dead_planes(dead_pos: jax.Array, dead_mask: jax.Array) -> jax.Array:
+    """Return (K, H, W) float32 one-hot death squares for dead/pre-killed units."""
+    k = dead_pos.shape[0]
+    idx = jnp.arange(k, dtype=jnp.int32)
+    pos = dead_pos.astype(jnp.int32)
+    planes = jnp.zeros((k, GRID_SIZE, GRID_SIZE), dtype=jnp.float32)
+    return planes.at[idx, pos[:, 0], pos[:, 1]].set(dead_mask.astype(jnp.float32))
 
 
 def build_atk_tensors(obs: AtkObs):
-    """Unpack AtkObs -> (spatial (30,30,19), entities (4,9), context (1,3))."""
+    """Unpack AtkObs -> (spatial (30,30,C_atk), entities (MAX_ATK, D), context (1, 3))."""
     is_place_vip = obs.phase == PHASE_PLACE_VIP
     is_play = obs.phase == PHASE_PLAY
     ones = jnp.ones((GRID_SIZE, GRID_SIZE), dtype=jnp.bool_)
 
     obs_mask = jnp.where(is_place_vip, ones, _unpack_bool_grid(obs.team_vis_bits))
     explored = jnp.where(is_place_vip, ones, _unpack_bool_grid(obs.atk_explored_bits))
-    vip_possible = _unpack_bool_grid(obs.vip_possible_bits)
 
     vis_opaque = obs.known_grid == TILE_OPAQUE
     vis_glass2 = obs.known_grid == TILE_GLASS_2WAY
@@ -320,20 +334,13 @@ def build_atk_tensors(obs: AtkObs):
     vis_ow_s = obs.known_grid == TILE_ONEWAY_S
     vis_ow_w = obs.known_grid == TILE_ONEWAY_W
 
-    ally_pos = obs.ally_pos.astype(jnp.int32)
-    ally_map = jnp.zeros((GRID_SIZE, GRID_SIZE), dtype=jnp.float32)
-    ally_map = ally_map.at[ally_pos[:, 0], ally_pos[:, 1]].max(
-        obs.ally_alive.astype(jnp.float32)
-    )
-
     vip_place_mask = jnp.where(
         is_place_vip,
         ~_IN_VIP_FORBIDDEN,
         jnp.zeros((GRID_SIZE, GRID_SIZE), dtype=jnp.bool_),
     )
-    ef0, ef1, ef2, ef3 = _unpack_face_bits(obs.enemy_face)
 
-    spatial = jnp.stack(
+    base_planes = jnp.stack(
         [
             obs_mask.astype(jnp.float32),
             explored.astype(jnp.float32),
@@ -344,20 +351,26 @@ def build_atk_tensors(obs: AtkObs):
             vis_ow_e.astype(jnp.float32),
             vis_ow_s.astype(jnp.float32),
             vis_ow_w.astype(jnp.float32),
-            ally_map,
-            _unpack_u8_unit(obs.enemy_heat),
-            _unpack_u8_unit(obs.vip_heat),
-            vip_possible.astype(jnp.float32),
             _ATK_SPAWN_F32,
             vip_place_mask.astype(jnp.float32),
-            ef0,
-            ef1,
-            ef2,
-            ef3,
         ],
-        axis=-1,
+        axis=0,
+    )  # (11, H, W)
+    ally_live = _build_ally_live_planes(obs.ally_pos, obs.ally_facing, obs.ally_alive)
+    enemy_heat = _unpack_u8_unit(obs.enemy_heat).reshape(
+        MAX_DEFENDERS * 4, GRID_SIZE, GRID_SIZE
+    )
+    enemy_possible = _unpack_bool_grid(obs.enemy_possible_bits).astype(jnp.float32)
+    enemy_dead = _build_dead_planes(obs.enemy_dead_pos, obs.enemy_dead)
+
+    spatial = jnp.transpose(
+        jnp.concatenate(
+            [base_planes, ally_live, enemy_heat, enemy_possible, enemy_dead], axis=0
+        ),
+        (1, 2, 0),
     )
 
+    ally_pos = obs.ally_pos.astype(jnp.int32)
     facing_oh = jax.nn.one_hot(obs.ally_facing.astype(jnp.int32), 4, dtype=jnp.float32)
     coords = ally_pos.astype(jnp.float32) / float(GRID_SIZE)
     entities = jnp.concatenate(
@@ -365,30 +378,30 @@ def build_atk_tensors(obs: AtkObs):
             coords,
             facing_oh,
             obs.ally_alive.astype(jnp.float32)[:, None],
+            obs.ally_dead.astype(jnp.float32)[:, None],
             (obs.ally_stun > 0).astype(jnp.float32)[:, None],
             (obs.ally_cd.astype(jnp.float32) / _ATK_MAX_FIRE_CD)[:, None],
+            _ATK_ID_OH,
         ],
         axis=-1,
-    )  # (4, 9)
+    )
 
     time_frac = obs.play_turn.astype(jnp.float32) / jnp.maximum(
         1.0, obs.max_turns.astype(jnp.float32)
     )
-    enemy_alive_frac = obs.enemy_alive_count.astype(jnp.float32) / float(N_DEFENDERS)
     context = jnp.array(
         [
             is_place_vip.astype(jnp.float32),
             is_play.astype(jnp.float32),
             time_frac,
-            enemy_alive_frac,
         ],
         dtype=jnp.float32,
-    )[None, :]  # (1, 4)
+    )[None, :]  # (1, 3)
     return spatial, entities, context
 
 
 def build_def_tensors(obs: DefObs):
-    """Unpack DefObs -> (spatial (30,30,17), entities (4,10), context (1,8))."""
+    """Unpack DefObs -> (spatial (30,30,C_def), entities (MAX_DEF, D), context (1, 8))."""
     is_setup = obs.phase != PHASE_PLAY
     ones = jnp.ones((GRID_SIZE, GRID_SIZE), dtype=jnp.bool_)
     obs_mask = jnp.where(is_setup, ones, _unpack_bool_grid(obs.team_vis_bits))
@@ -401,17 +414,7 @@ def build_def_tensors(obs: DefObs):
     w_ow_s = obs.grid == TILE_ONEWAY_S
     w_ow_w = obs.grid == TILE_ONEWAY_W
 
-    ally_pos = obs.ally_pos.astype(jnp.int32)
-    vip_map = jnp.zeros((GRID_SIZE, GRID_SIZE), dtype=jnp.float32).at[
-        ally_pos[0, 0], ally_pos[0, 1]
-    ].set(obs.ally_alive[0].astype(jnp.float32))
-    guard_map = jnp.zeros((GRID_SIZE, GRID_SIZE), dtype=jnp.float32).at[
-        ally_pos[1:, 0], ally_pos[1:, 1]
-    ].max(obs.ally_alive[1:].astype(jnp.float32))
-
-    ef0, ef1, ef2, ef3 = _unpack_face_bits(obs.enemy_face)
-
-    spatial = jnp.stack(
+    base_planes = jnp.stack(
         [
             obs_mask.astype(jnp.float32),
             _unpack_u8_unit(obs.vis_recency),
@@ -421,19 +424,26 @@ def build_def_tensors(obs: DefObs):
             w_ow_e.astype(jnp.float32),
             w_ow_s.astype(jnp.float32),
             w_ow_w.astype(jnp.float32),
-            vip_map,
-            guard_map,
-            _unpack_u8_unit(obs.enemy_heat),
             _ATK_SPAWN_F32,
             reachable.astype(jnp.float32),
-            ef0,
-            ef1,
-            ef2,
-            ef3,
         ],
-        axis=-1,
+        axis=0,
+    )  # (10, H, W)
+    ally_live = _build_ally_live_planes(obs.ally_pos, obs.ally_facing, obs.ally_alive)
+    enemy_heat = _unpack_u8_unit(obs.enemy_heat).reshape(
+        MAX_ATTACKERS * 4, GRID_SIZE, GRID_SIZE
+    )
+    enemy_possible = _unpack_bool_grid(obs.enemy_possible_bits).astype(jnp.float32)
+    enemy_dead = _build_dead_planes(obs.enemy_dead_pos, obs.enemy_dead)
+
+    spatial = jnp.transpose(
+        jnp.concatenate(
+            [base_planes, ally_live, enemy_heat, enemy_possible, enemy_dead], axis=0
+        ),
+        (1, 2, 0),
     )
 
+    ally_pos = obs.ally_pos.astype(jnp.int32)
     facing_oh = jax.nn.one_hot(obs.ally_facing.astype(jnp.int32), 4, dtype=jnp.float32)
     coords = ally_pos.astype(jnp.float32) / float(GRID_SIZE)
     entities = jnp.concatenate(
@@ -441,19 +451,21 @@ def build_def_tensors(obs: DefObs):
             coords,
             facing_oh,
             obs.ally_alive.astype(jnp.float32)[:, None],
+            obs.ally_dead.astype(jnp.float32)[:, None],
             _DEF_IS_VIP[:, None],
             (obs.ally_stun > 0).astype(jnp.float32)[:, None],
             (obs.ally_cd.astype(jnp.float32) / _DEF_MAX_FIRE_CD)[:, None],
+            _DEF_ID_OH,
         ],
         axis=-1,
-    )  # (4, 10)
+    )
 
     # Defense phases: PHASE_WALLS=1 -> 0, PHASE_SPAWN_DEF=2 -> 1, PHASE_PLAY=3 -> 2
     def_phase_idx = jnp.clip(obs.phase.astype(jnp.int32) - 1, 0, 2)
     phase_oh = jax.nn.one_hot(def_phase_idx, 3, dtype=jnp.float32)
     budget_frac = obs.budget.astype(jnp.float32) / _BUDGET_NORM
     def_frac = jnp.array(
-        [obs.def_placed.astype(jnp.float32) / float(N_DEFENDERS)], dtype=jnp.float32
+        [obs.def_placed.astype(jnp.float32) / float(MAX_DEFENDERS)], dtype=jnp.float32
     )
     time_frac = jnp.array(
         [
@@ -462,13 +474,7 @@ def build_def_tensors(obs: DefObs):
         ],
         dtype=jnp.float32,
     )
-    enemy_alive_frac = jnp.array(
-        [obs.enemy_alive_count.astype(jnp.float32) / float(N_ATTACKERS)],
-        dtype=jnp.float32,
-    )
-    context = jnp.concatenate(
-        [phase_oh, budget_frac, def_frac, time_frac, enemy_alive_frac]
-    )[None, :]  # (1, 9)
+    context = jnp.concatenate([phase_oh, budget_frac, def_frac, time_frac])[None, :]  # (1, 8)
     return spatial, entities, context
 
 
@@ -640,7 +646,7 @@ def _run_transformer(
     x = _rms_norm(x, p["final_norm_g"])
 
     spat_out = x[:, :NUM_PATCHES, :]
-    ent_out = x[:, NUM_PATCHES : NUM_PATCHES + N_ATTACKERS, :]
+    ent_out = x[:, NUM_PATCHES : NUM_PATCHES + entities.shape[1], :]
     val_out = x[:, -1, :]
     return spat_out, ent_out, val_out
 
@@ -722,16 +728,16 @@ def _def_valid_guard_spawn_mask(obs: DefObs) -> jax.Array:
 
 def _can_hit_along_ray(
     grid: jax.Array,
-    enemy_face: jax.Array,
+    enemy_heat: jax.Array,
     ally_pos: jax.Array,
     ally_facing: jax.Array,
 ) -> jax.Array:
     """Return (N_team,) bool: whether each agent's clear firing ray can hit a visible enemy.
 
-    Strictly information-hygienic: uses only the team's known grid and live visible
-    enemy_face map (non-zero for any living visible enemy regardless of facing/defense).
-    Empty tiles never block vision and FIRE_RANGE <= VISION_RADIUS, so every cell on a
-    clear firing ray is guaranteed visible to the shooter.
+    Strictly information-hygienic: uses only the team's known grid and per-dude directional
+    enemy_heat (K_opp, 4, H, W). Because visible cells zero out decayed heat and dead enemies
+    are zeroed out, a clear ray cell has non-zero enemy_heat iff a living enemy is on it
+    (regardless of facing/defense). Empty tiles never block vision and FIRE_RANGE <= VISION_RADIUS.
     """
     pos = ally_pos.astype(jnp.int32)
     sf = ally_facing.astype(jnp.int32)
@@ -749,15 +755,16 @@ def _can_hit_along_ray(
         ry_c = jnp.clip(ry, 0, GRID_SIZE - 1)
         rx_c = jnp.clip(rx, 0, GRID_SIZE - 1)
         clear = clear & in_b & (grid[ry_c, rx_c] == TILE_EMPTY)
-        can_hit = can_hit | (clear & (enemy_face[ry_c, rx_c] != 0))
+        has_enemy = jnp.any(enemy_heat[:, :, ry_c, rx_c] != 0, axis=(0, 1))
+        can_hit = can_hit | (clear & has_enemy)
     return can_hit
 
 
 def _atk_play_legal_mask(obs: AtkObs) -> jax.Array:
     can_fire = (obs.ally_cd == 0) & _can_hit_along_ray(
-        obs.known_grid, obs.enemy_face, obs.ally_pos, obs.ally_facing
+        obs.known_grid, obs.enemy_heat, obs.ally_pos, obs.ally_facing
     )
-    legal = jnp.ones((N_ATTACKERS, N_ACTIONS), dtype=jnp.bool_)
+    legal = jnp.ones((MAX_ATTACKERS, N_ACTIONS), dtype=jnp.bool_)
     return legal.at[:, ACTION_FIRE].set(can_fire)
 
 
@@ -766,10 +773,10 @@ def _def_play_legal_mask(obs: DefObs) -> jax.Array:
         (obs.ally_cd == 0)
         & (~_DEF_IS_VIP_BOOL)
         & _can_hit_along_ray(
-            obs.grid, obs.enemy_face, obs.ally_pos, obs.ally_facing
+            obs.grid, obs.enemy_heat, obs.ally_pos, obs.ally_facing
         )
     )
-    legal = jnp.ones((N_DEFENDERS, N_ACTIONS), dtype=jnp.bool_)
+    legal = jnp.ones((MAX_DEFENDERS, N_ACTIONS), dtype=jnp.bool_)
     return legal.at[:, ACTION_FIRE].set(can_fire)
 
 
@@ -798,11 +805,11 @@ def _play_magnet_logp(legal: jax.Array, kind: str) -> jax.Array:
 # --- Action sampling ---
 
 def sample_atk_play_only(play_logits: jax.Array, obs: AtkObs, key: jax.Array):
-    zeros = jnp.zeros((N_AGENTS,), dtype=jnp.int32)
+    zeros = jnp.zeros((MAX_AGENTS,), dtype=jnp.int32)
     legal = _atk_play_legal_mask(obs)
     masked = jnp.where(legal, play_logits, -1e9)
     active_actions = jax.random.categorical(key, masked, axis=-1).astype(jnp.int32)
-    actions = zeros.at[:N_ATTACKERS].set(active_actions)
+    actions = zeros.at[:MAX_ATTACKERS].set(active_actions)
     can_act = obs.ally_alive & (obs.ally_stun == 0)
     return actions, jnp.any(can_act)
 
@@ -814,7 +821,7 @@ def sample_atk_full(
     key: jax.Array,
 ):
     k_play, k_vip = jax.random.split(key, 2)
-    zeros = jnp.zeros((N_AGENTS,), dtype=jnp.int32)
+    zeros = jnp.zeros((MAX_AGENTS,), dtype=jnp.int32)
     play_actions, play_has_dec = sample_atk_play_only(play_logits, obs, k_play)
 
     vip_mask = _atk_valid_vip_mask(obs)
@@ -829,11 +836,11 @@ def sample_atk_full(
 
 
 def sample_def_play_only(play_logits: jax.Array, obs: DefObs, key: jax.Array):
-    zeros = jnp.zeros((N_AGENTS,), dtype=jnp.int32)
+    zeros = jnp.zeros((MAX_AGENTS,), dtype=jnp.int32)
     legal = _def_play_legal_mask(obs)
     masked = jnp.where(legal, play_logits, -1e9)
     active_actions = jax.random.categorical(key, masked, axis=-1).astype(jnp.int32)
-    actions = zeros.at[N_ATTACKERS:].set(active_actions)
+    actions = zeros.at[MAX_ATTACKERS:].set(active_actions)
     can_act = obs.ally_alive & (obs.ally_stun == 0)
     return actions, jnp.any(can_act)
 
@@ -846,7 +853,7 @@ def sample_def_full(
     key: jax.Array,
 ):
     k_play, k_wall, k_dir, k_spawn = jax.random.split(key, 4)
-    zeros = jnp.zeros((N_AGENTS,), dtype=jnp.int32)
+    zeros = jnp.zeros((MAX_AGENTS,), dtype=jnp.int32)
 
     play_actions, play_has_dec = sample_def_play_only(play_logits, obs, k_play)
 
@@ -906,7 +913,7 @@ def _eval_play_common(
     ref_lp_play = jax.nn.log_softmax(jnp.where(legal_play, ref_play_logits, -1e9), axis=-1)
     mag_lp_play = _play_magnet_logp(legal_play, magnet_kind)
 
-    idx = jnp.arange(N_ATTACKERS)
+    idx = jnp.arange(play_logits.shape[0])
     clipped_acts = jnp.clip(active_acts, 0, N_ACTIONS - 1)
     logp = jnp.sum(can_act_f * lp_play[idx, clipped_acts])
     old_logp = jnp.sum(can_act_f * ref_lp_play[idx, clipped_acts])
@@ -957,7 +964,7 @@ def eval_atk_play_single(
         ref_play_logits,
         _atk_play_legal_mask(obs),
         obs.ally_alive & (obs.ally_stun == 0),
-        actions[:N_ATTACKERS],
+        actions[:MAX_ATTACKERS],
         magnet_kind,
     )
 
@@ -991,7 +998,7 @@ def eval_def_play_single(
         ref_play_logits,
         _def_play_legal_mask(obs),
         obs.ally_alive & (obs.ally_stun == 0),
-        actions[N_ATTACKERS:],
+        actions[MAX_ATTACKERS:],
         magnet_kind,
     )
 

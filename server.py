@@ -84,12 +84,16 @@ def _pack_frame(state, last_actions=None, prev_phase=None, prev_def_placed=None)
     grid_b64 = base64.b64encode(grid_u8.tobytes()).decode("ascii")
     vis_b64 = _pack_bits(state.vis)
     atk_explored_b64 = _pack_bits(state.atk_explored)
-    atk_vip_possible_b64 = _pack_bits(state.atk_vip_possible)
+    atk_vip_possible_b64 = _pack_bits(state.atk_def_possible[0])
     atk_vis_recency_b64 = _pack_u8_unit(state.atk_vis_recency)
     def_vis_recency_b64 = _pack_u8_unit(state.def_vis_recency)
-    atk_enemy_heat_b64 = _pack_u8_unit(state.atk_enemy_heat)
-    atk_vip_heat_b64 = _pack_u8_unit(state.atk_vip_heat)
-    def_enemy_heat_b64 = _pack_u8_unit(state.def_enemy_heat)
+    atk_eh = np.asarray(jax.device_get(state.atk_enemy_heat), dtype=np.float32)
+    def_eh = np.asarray(jax.device_get(state.def_enemy_heat), dtype=np.float32)
+    atk_enemy_heat_b64 = _pack_u8_unit(
+        np.max(atk_eh[1:], axis=(0, 1)) if atk_eh.shape[0] > 1 else np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.float32)
+    )
+    atk_vip_heat_b64 = _pack_u8_unit(np.max(atk_eh[0], axis=0))
+    def_enemy_heat_b64 = _pack_u8_unit(np.max(def_eh, axis=(0, 1)))
 
     last_placed = None
     last_spawned = None

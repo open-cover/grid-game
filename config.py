@@ -6,13 +6,16 @@ GRID_SIZE = MAX_GRID_SIZE
 SPAWN_SIZE = 6        # Attackers spawn in [0:SPAWN_SIZE, 0:SPAWN_SIZE]
 VIP_SPAWN_MIN_DIST = 8  # Min Chebyshev distance from attacker spawn box for VIP placement
 
-# Agents (4v4; Defender #0 / agent index 4 is the visible VIP)
-N_ATTACKERS = 4
-N_DEFENDERS = 4
-N_AGENTS = N_ATTACKERS + N_DEFENDERS
+# Agents (up to MAX_ATTACKERS v MAX_DEFENDERS; Defender #0 / agent index MAX_ATTACKERS is the visible VIP)
+MAX_ATTACKERS = 4
+MAX_DEFENDERS = 4
+MAX_AGENTS = MAX_ATTACKERS + MAX_DEFENDERS
+N_ATTACKERS = MAX_ATTACKERS
+N_DEFENDERS = MAX_DEFENDERS
+N_AGENTS = MAX_AGENTS
 TEAM_ATTACK = 0
 TEAM_DEFEND = 1
-VIP_INDEX = N_ATTACKERS  # Agent index 4 (first defender)
+VIP_INDEX = MAX_ATTACKERS  # Agent index 4 (first defender)
 
 # Cardinal directions: N=0, E=1, S=2, W=3
 DIR_N = 0
@@ -42,7 +45,6 @@ ATK_FIRE_STUN = 0     # Attacker recovery turns after firing (stays mobile)
 DEF_FIRE_STUN = 1     # Defender guard recovery turns after firing (anti-camp / tradeable)
 ATK_FIRE_COOLDOWN = 1 # Attacker turns before firing again
 DEF_FIRE_COOLDOWN = 2 # Defender guard turns before firing again
-GUNSHOT_HEAR_RADIUS = 8  # L2 radius (cells, ignores walls) for opposing team to hear gunfire pings
 HEATMAP_DECAY = 0.85  # Per-turn decay for shared team last-seen enemy heatmaps
 VIS_RECENCY_DECAY = 0.95  # Per-turn decay for shared team vision recency / freshness maps
 

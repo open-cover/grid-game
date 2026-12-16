@@ -31,6 +31,8 @@ from config import (
     ACTION_FIRE,
     DEFAULT_MAX_TURNS,
     GRID_SIZE,
+    MAX_ATTACKERS,
+    MAX_DEFENDERS,
     N_AGENTS,
     N_ATTACKERS,
     PHASE_PLACE_VIP,
@@ -84,6 +86,8 @@ class TrainConfig:
     rollout_steps: int = 128      # 2048 * 128 = 262,144 env steps/iter -> 32,768 atk + 32,768 def kept
     minibatch: int = 4096
     max_turns: int = DEFAULT_MAX_TURNS
+    min_attackers: int = MAX_ATTACKERS  # per-episode min attackers (<= MAX_ATTACKERS)
+    min_defenders: int = MAX_DEFENDERS  # per-episode min defenders (<= MAX_DEFENDERS)
 
     # Ataraxos PPO + KL + Magnet hyperparameters
     clip_range: float = 0.2
@@ -452,8 +456,18 @@ def make_train_fns(cfg: TrainConfig, net_cfg: NetConfig):
 
             rst_keys = jax.random.split(k_rst, B)
             nxt_st, done, winner, final_pt, forfeit = jax.vmap(
-                auto_reset_step, in_axes=(0, 0, 0, None)
-            )(st, actions, rst_keys, cfg.max_turns)
+                auto_reset_step, in_axes=(0, 0, 0, None, None, None, None, None, None)
+            )(
+                st,
+                actions,
+                rst_keys,
+                cfg.max_turns,
+                None,
+                cfg.min_attackers,
+                MAX_ATTACKERS,
+                cfg.min_defenders,
+                MAX_DEFENDERS,
+            )
 
             new_exp = jnp.sum(nxt_st.atk_explored, axis=(-2, -1)).astype(jnp.float32)
             new_atk_alive = jnp.sum(nxt_st.alive[:, :N_ATTACKERS], axis=-1).astype(jnp.float32)
@@ -494,11 +508,15 @@ def make_train_fns(cfg: TrainConfig, net_cfg: NetConfig):
             atk_out_frac = jnp.where(
                 is_atk_play, n_atk_out / jnp.maximum(new_atk_alive, 1.0), 0.0
             )
-            # Fraction of living Attackers accurately tracked on Defense's enemy heatmap (1.0=live sight, decays at 0.85)
+            # Fraction of living Attackers accurately tracked on their own channel of Defense's enemy heatmap
             batch_idx = jnp.arange(B)[:, None]
-            atk_heat_at_pos = nxt_st.def_enemy_heat[
-                batch_idx, atk_pos_nxt[:, :, 0], atk_pos_nxt[:, :, 1]
-            ]
+            atk_idx = jnp.arange(MAX_ATTACKERS)[None, :]
+            atk_heat_at_pos = jnp.max(
+                nxt_st.def_enemy_heat[
+                    batch_idx, atk_idx, :, atk_pos_nxt[:, :, 0], atk_pos_nxt[:, :, 1]
+                ],
+                axis=-1,
+            )
             def_spot_sum = jnp.sum(atk_alive_nxt.astype(jnp.float32) * atk_heat_at_pos, axis=-1)
             def_spot_frac = jnp.where(
                 is_def_play, def_spot_sum / jnp.maximum(new_atk_alive, 1.0), 0.0
@@ -1103,8 +1121,21 @@ def main(argv=None):
         start_decisions = int(ck["decisions"])
         print(f"Resumed from {cfg.resume} at iter {start_it} ({start_decisions:,} decisions)")
 
-    reset_vmap = jax.jit(jax.vmap(env_reset, in_axes=(0, None)))
-    env_states = reset_vmap(jax.random.split(k_env, cfg.num_envs), cfg.max_turns)
+    k_env_rst, k_na, k_nd = jax.random.split(k_env, 3)
+    if cfg.min_attackers == MAX_ATTACKERS and cfg.min_defenders == MAX_DEFENDERS:
+        reset_vmap = jax.jit(jax.vmap(env_reset, in_axes=(0, None)))
+        env_states = reset_vmap(jax.random.split(k_env_rst, cfg.num_envs), cfg.max_turns)
+    else:
+        init_na = jax.random.randint(
+            k_na, (cfg.num_envs,), cfg.min_attackers, MAX_ATTACKERS + 1, dtype=jnp.int32
+        )
+        init_nd = jax.random.randint(
+            k_nd, (cfg.num_envs,), cfg.min_defenders, MAX_DEFENDERS + 1, dtype=jnp.int32
+        )
+        reset_vmap = jax.jit(jax.vmap(env_reset, in_axes=(0, None, None, 0, 0)))
+        env_states = reset_vmap(
+            jax.random.split(k_env_rst, cfg.num_envs), cfg.max_turns, None, init_na, init_nd
+        )
 
     state = TrainState(
         params=params,
