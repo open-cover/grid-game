@@ -11,6 +11,8 @@ import jax.numpy as jnp
 
 from config import (
     GRID_SIZE,
+    MAX_ATTACKERS,
+    MAX_DEFENDERS,
     VISION_RADIUS,
     FOV_HALF_ANGLE_DEG,
     NUM_RAYS,
@@ -180,8 +182,28 @@ def compute_all_visibility(
     facing: jax.Array,
     alive: jax.Array | None = None,
 ) -> jax.Array:
-    """Compute (N_AGENTS, H, W) boolean visibility masks for all agents."""
-    vis = jax.vmap(compute_agent_visibility, in_axes=(None, 0, 0))(grid, pos, facing)
+    """Compute (N_AGENTS, H, W) boolean visibility masks for all agents.
+
+    Living non-VIP defenders block Attacker line of sight just like opaque walls
+    (Attackers can still see the defender's cell itself, but not behind them).
+    """
+    guard_pos = pos[MAX_ATTACKERS + 1 :]
+    guard_alive = (
+        alive[MAX_ATTACKERS + 1 :]
+        if alive is not None
+        else jnp.ones((MAX_DEFENDERS - 1,), dtype=jnp.bool_)
+    )
+    guard_occ = jnp.zeros((GRID_SIZE, GRID_SIZE), dtype=jnp.bool_)
+    guard_occ = guard_occ.at[guard_pos[:, 0], guard_pos[:, 1]].max(guard_alive)
+    atk_grid = jnp.where(guard_occ, jnp.uint8(TILE_OPAQUE), grid)
+
+    atk_vis = jax.vmap(compute_agent_visibility, in_axes=(None, 0, 0))(
+        atk_grid, pos[:MAX_ATTACKERS], facing[:MAX_ATTACKERS]
+    )
+    def_vis = jax.vmap(compute_agent_visibility, in_axes=(None, 0, 0))(
+        grid, pos[MAX_ATTACKERS:], facing[MAX_ATTACKERS:]
+    )
+    vis = jnp.concatenate([atk_vis, def_vis], axis=0)
     if alive is not None:
         vis = vis & alive[:, None, None]
     return vis

@@ -28,7 +28,6 @@ import jax
 import jax.numpy as jnp
 
 from config import (
-    ACTION_FIRE,
     DEFAULT_MAX_TURNS,
     GRID_SIZE,
     MAX_AGENTS,
@@ -53,6 +52,7 @@ from env import (
 )
 from policy import (
     NET_SIZES,
+    N_PLAY_HEAD_LOGITS,
     AtkObs,
     DefObs,
     NetConfig,
@@ -469,7 +469,7 @@ def make_train_fns(cfg: TrainConfig, net_cfg: NetConfig):
 
             def _skip_atk(_):
                 return (
-                    jnp.zeros((B, MAX_ATTACKERS, 13), dtype=jnp.float32),
+                    jnp.zeros((B, MAX_ATTACKERS, N_PLAY_HEAD_LOGITS), dtype=jnp.float32),
                     jnp.zeros((B,), dtype=jnp.float32),
                     jnp.zeros((B, MAX_AGENTS), dtype=jnp.int32),
                     jnp.zeros((B,), dtype=jnp.bool_),
@@ -483,7 +483,7 @@ def make_train_fns(cfg: TrainConfig, net_cfg: NetConfig):
 
             def _skip_def(_):
                 return (
-                    jnp.zeros((B, MAX_DEFENDERS, 13), dtype=jnp.float32),
+                    jnp.zeros((B, MAX_DEFENDERS, N_PLAY_HEAD_LOGITS), dtype=jnp.float32),
                     jnp.zeros((B,), dtype=jnp.float32),
                     jnp.zeros((B, MAX_AGENTS), dtype=jnp.int32),
                     jnp.zeros((B,), dtype=jnp.bool_),
@@ -501,22 +501,6 @@ def make_train_fns(cfg: TrainConfig, net_cfg: NetConfig):
             has_dec_def = is_def & def_hdec
 
             # Auxiliary shaping trackers
-            atk_fired = (
-                is_atk[:, None]
-                & atk_obs_t.ally_alive
-                & (atk_obs_t.ally_cd == 0)
-                & (actions[:, :MAX_ATTACKERS] == ACTION_FIRE)
-            )
-            def_fired = (
-                is_def[:, None]
-                & def_obs_t.ally_alive
-                & (def_obs_t.ally_cd == 0)
-                & (~def_is_vip_row)
-                & (actions[:, MAX_ATTACKERS:] == ACTION_FIRE)
-            )
-            n_shots_atk = jnp.sum(atk_fired, axis=-1).astype(jnp.float32)
-            n_shots_def = jnp.sum(def_fired, axis=-1).astype(jnp.float32)
-
             prev_atk_exp = jnp.sum(st.atk_explored, axis=(-2, -1)).astype(jnp.float32)
             prev_atk_alive = jnp.sum(st.alive[:, :MAX_ATTACKERS], axis=-1).astype(jnp.float32)
             prev_def_alive = jnp.sum(st.alive[:, MAX_ATTACKERS:], axis=-1).astype(jnp.float32)
@@ -537,17 +521,13 @@ def make_train_fns(cfg: TrainConfig, net_cfg: NetConfig):
                 0.0,
             )
             atk_kill_delta = jnp.where(
-                active_play & is_atk, jnp.maximum(0.0, prev_def_alive - new_def_alive), 0.0
+                active_play, jnp.maximum(0.0, prev_def_alive - new_def_alive), 0.0
             )
             def_kill_delta = jnp.where(
-                active_play & is_def, jnp.maximum(0.0, prev_atk_alive - new_atk_alive), 0.0
+                active_play, jnp.maximum(0.0, prev_atk_alive - new_atk_alive), 0.0
             )
-            atk_miss_delta = jnp.where(
-                active_play & is_atk, jnp.maximum(0.0, n_shots_atk - atk_kill_delta), 0.0
-            )
-            def_miss_delta = jnp.where(
-                active_play & is_def, jnp.maximum(0.0, n_shots_def - def_kill_delta), 0.0
-            )
+            atk_miss_delta = jnp.zeros((B,), dtype=jnp.float32)
+            def_miss_delta = jnp.zeros((B,), dtype=jnp.float32)
 
             atk_pos_n = nxt.pos[:, :MAX_ATTACKERS, :]
             atk_out_box = (atk_pos_n[:, :, 0] >= SPAWN_SIZE) | (atk_pos_n[:, :, 1] >= SPAWN_SIZE)

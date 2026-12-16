@@ -29,7 +29,6 @@ from config import (
     N_DEFENDERS,
     N_AGENTS,
     VIP_INDEX,
-    FIRE_RANGE,
     N_WALL_TYPES,
     PHASE_PLACE_VIP,
     PHASE_WALLS,
@@ -40,7 +39,7 @@ from config import (
     TOTAL_SETUP_TURNS,
     DEFAULT_MAX_TURNS,
 )
-from env import reset as env_reset, step as env_step
+from env import reset as env_reset, step as env_step, is_blocker_mask
 from policy import NET_SIZES, NetConfig, init_policy_params, sample_actions
 
 VIEWER_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "viewer", "index.html")
@@ -78,6 +77,7 @@ def _pack_frame(state, last_actions=None, prev_phase=None, prev_def_placed=None)
     pos = np.asarray(jax.device_get(state.pos), dtype=np.int32).tolist()
     facing = np.asarray(jax.device_get(state.facing), dtype=np.int32).tolist()
     alive = np.asarray(jax.device_get(state.alive), dtype=np.bool_).tolist()
+    blocker = np.asarray(jax.device_get(is_blocker_mask(state)), dtype=np.bool_).tolist()
     budget = np.asarray(jax.device_get(state.budget), dtype=np.int32).tolist()
     grid_u8 = np.asarray(jax.device_get(state.grid), dtype=np.uint8)
     grid_b64 = base64.b64encode(grid_u8.tobytes()).decode("ascii")
@@ -131,6 +131,7 @@ def _pack_frame(state, last_actions=None, prev_phase=None, prev_def_placed=None)
         "pos": pos,
         "facing": facing,
         "alive": alive,
+        "blocker": blocker,
         "last_actions": last_actions_list,
         "last_placed": last_placed,
         "last_spawned": last_spawned,
@@ -261,7 +262,6 @@ class GameSession:
             "n_defenders": N_DEFENDERS,
             "n_agents": N_AGENTS,
             "vip_index": VIP_INDEX,
-            "fire_range": FIRE_RANGE,
             "wall_setup_turns": WALL_SETUP_TURNS,
             "setup_turns": self.setup_turns,
             "initial_budget": list(WALL_BUDGET),

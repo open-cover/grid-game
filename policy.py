@@ -20,17 +20,22 @@ import jax.numpy as jnp
 from config import (
     GRID_SIZE,
     SPAWN_SIZE,
+    VIP_SPAWN_MIN_DIST,
     MAX_ATTACKERS,
     MAX_DEFENDERS,
     MAX_AGENTS,
-    DIR_DY,
-    DIR_DX,
+    MOVE_DY,
+    MOVE_DX,
     N_MOVE_DIRS,
-    N_ACTIONS,
-    ACTION_FIRE,
-    FIRE_RANGE,
-    ATK_FIRE_COOLDOWN,
-    DEF_FIRE_COOLDOWN,
+    ACTION_STAY,
+    N_MOVE_ACTIONS,
+    ROT_KEEP,
+    N_ROT_ACTIONS,
+    ATK_ROT_COOLDOWN,
+    DEF_ROT_COOLDOWN,
+    VIP_MOVE_COOLDOWN,
+    DEF_BLOCKER_TURNS,
+    DEF_BLOCKER_MAX_TURNS,
     N_WALL_TYPES,
     TEAM_ATTACK,
     VIP_INDEX,
@@ -41,6 +46,7 @@ from config import (
     TILE_ONEWAY_E,
     TILE_ONEWAY_S,
     TILE_ONEWAY_W,
+    PHASE_PLACE_VIP,
     PHASE_WALLS,
     PHASE_SPAWN_DEF,
     PHASE_PLAY,
@@ -57,21 +63,24 @@ from env import (
     EnvState,
     active_wall_bucket,
     dilate_8,
+    is_blocker_mask,
 )
+
+N_PLAY_HEAD_LOGITS = N_MOVE_ACTIONS + N_ROT_ACTIONS  # 9 + 5 = 14
 
 # Pure-spatial channel counts (zero token-only inputs)
 # Attack play: vis, explored, recency, 6 known walls, atk_spawn (10)
 #            + ally_live (MAX_ATTACKERS * 4) + ally_dead (MAX_ATTACKERS)
 #            + enemy_heat (MAX_DEFENDERS * 4) + enemy_possible (MAX_DEFENDERS) + enemy_dead (MAX_DEFENDERS)
-#            + time_frac, ally_cd_map (2)
-ATK_OBS_CHANNELS = 10 + 5 * MAX_ATTACKERS + 6 * MAX_DEFENDERS + 2  # 56
+#            + time_frac, ally_rot_cd_map, visible_enemy_blockers (3)
+ATK_OBS_CHANNELS = 10 + 5 * MAX_ATTACKERS + 6 * MAX_DEFENDERS + 3  # 57
 ATK_ALLY_LIVE_START = 10
 
 # Defense play: vis, recency, 6 full walls, atk_spawn (9)
 #             + ally_live (MAX_DEFENDERS * 4) + ally_dead (MAX_DEFENDERS)
 #             + enemy_heat (MAX_ATTACKERS * 4) + enemy_possible (MAX_ATTACKERS) + enemy_dead (MAX_ATTACKERS)
-#             + time_frac, ally_cd_map (2)
-DEF_OBS_CHANNELS = 9 + 5 * MAX_DEFENDERS + 6 * MAX_ATTACKERS + 2  # 55
+#             + time_frac, ally_rot_cd_map, ally_move_cd_map, ally_blocker_map, ally_stat_frac_map (5)
+DEF_OBS_CHANNELS = 9 + 5 * MAX_DEFENDERS + 6 * MAX_ATTACKERS + 5  # 58
 DEF_ALLY_LIVE_START = 9
 
 # Defense setup: 6 full walls, atk_spawn, reachable, wall_group, wall_adj (10)
@@ -82,12 +91,17 @@ SETUP_OBS_CHANNELS = 10 + 5 * MAX_DEFENDERS + 7  # 37
 GRID_DOWN = GRID_SIZE // PATCH_SIZE  # 30 // 3 = 10
 NUM_GLOBAL_TOKENS = GRID_DOWN * GRID_DOWN  # 100
 
-_ATK_MAX_FIRE_CD = float(max(1, ATK_FIRE_COOLDOWN))
-_DEF_MAX_FIRE_CD = float(max(1, DEF_FIRE_COOLDOWN))
+_ATK_MAX_ROT_CD = float(max(1, ATK_ROT_COOLDOWN))
+_DEF_MAX_ROT_CD = float(max(1, DEF_ROT_COOLDOWN))
+_VIP_MAX_MOVE_CD = float(max(1, VIP_MOVE_COOLDOWN))
+_DEF_MAX_STAT_TURNS = float(max(1, DEF_BLOCKER_TURNS + DEF_BLOCKER_MAX_TURNS))
 
 _YS = jnp.arange(GRID_SIZE)[:, None]
 _XS = jnp.arange(GRID_SIZE)[None, :]
 _IN_ATK_SPAWN = (_YS < SPAWN_SIZE) & (_XS < SPAWN_SIZE)
+_IN_VIP_FORBIDDEN = (_YS < SPAWN_SIZE + VIP_SPAWN_MIN_DIST) & (
+    _XS < SPAWN_SIZE + VIP_SPAWN_MIN_DIST
+)
 _ATK_SPAWN_F32 = _IN_ATK_SPAWN.astype(jnp.float32)
 
 # Static CoordConv channels in [-1, 1]
@@ -107,22 +121,8 @@ _BUDGET_NORM = jnp.array(
 )
 _DEF_IS_VIP_BOOL = jnp.arange(MAX_DEFENDERS, dtype=jnp.int32) == (VIP_INDEX - MAX_ATTACKERS)
 _BIT_WEIGHTS = jnp.uint32(1) << jnp.arange(GRID_SIZE, dtype=jnp.uint32)
-_DIR_DY = jnp.array(DIR_DY, dtype=jnp.int32)
-_DIR_DX = jnp.array(DIR_DX, dtype=jnp.int32)
-
-# Precomputed hierarchical magnet log-probs for play actions
-_MAG_HIER_FIRE_LP = jnp.array(
-    [math.log(1.0 / (3.0 * N_MOVE_DIRS))] * N_MOVE_DIRS
-    + [math.log(1.0 / 12.0)] * 4
-    + [math.log(1.0 / 3.0)],
-    dtype=jnp.float32,
-)
-_MAG_HIER_NOFIRE_LP = jnp.array(
-    [math.log(1.0 / (2.0 * N_MOVE_DIRS))] * N_MOVE_DIRS
-    + [math.log(1.0 / 8.0)] * 4
-    + [-1e9],
-    dtype=jnp.float32,
-)
+_MOVE_DY = jnp.array(MOVE_DY, dtype=jnp.int32)
+_MOVE_DX = jnp.array(MOVE_DX, dtype=jnp.int32)
 
 # Magnet log-probs for new_group Bernoulli gate
 _MAG_NG_LP1 = math.log(max(1e-6, min(1.0 - 1e-6, SETUP_NEW_GROUP_MAGNET_P)))
@@ -193,7 +193,8 @@ class AtkObs(NamedTuple):
     ally_facing: jax.Array          # (MAX_ATTACKERS,) int8
     ally_alive: jax.Array           # (MAX_ATTACKERS,) bool
     ally_dead: jax.Array            # (MAX_ATTACKERS,) bool
-    ally_cd: jax.Array              # (MAX_ATTACKERS,) int8
+    ally_rot_cd: jax.Array          # (MAX_ATTACKERS,) int8
+    enemy_blocker_bits: jax.Array   # (H,) uint32 (currently visible blocking defenders)
     play_turn: jax.Array            # () int16
     max_turns: jax.Array            # () int16
 
@@ -212,7 +213,9 @@ class DefObs(NamedTuple):
     ally_facing: jax.Array          # (MAX_DEFENDERS,) int8
     ally_alive: jax.Array           # (MAX_DEFENDERS,) bool
     ally_dead: jax.Array            # (MAX_DEFENDERS,) bool
-    ally_cd: jax.Array              # (MAX_DEFENDERS,) int8
+    ally_rot_cd: jax.Array          # (MAX_DEFENDERS,) int8
+    ally_move_cd: jax.Array         # (MAX_DEFENDERS,) int8
+    ally_stationary: jax.Array      # (MAX_DEFENDERS,) int8
     play_turn: jax.Array            # () int16
     max_turns: jax.Array            # () int16
 
@@ -240,6 +243,11 @@ def extract_atk_obs(state: EnvState) -> AtkObs:
     def_dead_pos = jnp.where(
         def_dead[:, None], state.pos[MAX_ATTACKERS:], jnp.int32(0)
     ).astype(jnp.int8)
+    def_blockers = is_blocker_mask(state)[MAX_ATTACKERS:]
+    def_pos = state.pos[MAX_ATTACKERS:]
+    blocker_grid = jnp.zeros((GRID_SIZE, GRID_SIZE), dtype=jnp.bool_)
+    blocker_grid = blocker_grid.at[def_pos[:, 0], def_pos[:, 1]].max(def_blockers)
+    vis_blocker_grid = blocker_grid & atk_vis
 
     return AtkObs(
         known_grid=known_grid,
@@ -254,7 +262,8 @@ def extract_atk_obs(state: EnvState) -> AtkObs:
         ally_facing=state.facing[:MAX_ATTACKERS].astype(jnp.int8),
         ally_alive=state.alive[:MAX_ATTACKERS],
         ally_dead=state.dead[:MAX_ATTACKERS],
-        ally_cd=state.fire_cd[:MAX_ATTACKERS].astype(jnp.int8),
+        ally_rot_cd=state.rot_cd[:MAX_ATTACKERS].astype(jnp.int8),
+        enemy_blocker_bits=_pack_bool_grid(vis_blocker_grid),
         play_turn=state.play_turn.astype(jnp.int16),
         max_turns=state.max_turns.astype(jnp.int16),
     )
@@ -280,7 +289,9 @@ def extract_def_obs(state: EnvState) -> DefObs:
         ally_facing=state.facing[MAX_ATTACKERS:].astype(jnp.int8),
         ally_alive=state.alive[MAX_ATTACKERS:],
         ally_dead=state.dead[MAX_ATTACKERS:],
-        ally_cd=state.fire_cd[MAX_ATTACKERS:].astype(jnp.int8),
+        ally_rot_cd=state.rot_cd[MAX_ATTACKERS:].astype(jnp.int8),
+        ally_move_cd=state.move_cd[MAX_ATTACKERS:].astype(jnp.int8),
+        ally_stationary=state.stationary_turns[MAX_ATTACKERS:].astype(jnp.int8),
         play_turn=state.play_turn.astype(jnp.int16),
         max_turns=state.max_turns.astype(jnp.int16),
     )
@@ -365,10 +376,11 @@ def build_atk_spatial(obs: AtkObs) -> jax.Array:
         1.0, obs.max_turns.astype(jnp.float32)
     )
     time_plane = jnp.full((GRID_SIZE, GRID_SIZE), time_frac, dtype=jnp.float32)
-    cd_plane = _stamp_unit_scalar(
-        obs.ally_pos, obs.ally_alive, obs.ally_cd.astype(jnp.float32) / _ATK_MAX_FIRE_CD
+    rot_cd_plane = _stamp_unit_scalar(
+        obs.ally_pos, obs.ally_alive, obs.ally_rot_cd.astype(jnp.float32) / _ATK_MAX_ROT_CD
     )
-    extra = jnp.stack([time_plane, cd_plane], axis=0)
+    blocker_plane = _unpack_bool_grid(obs.enemy_blocker_bits).astype(jnp.float32)
+    extra = jnp.stack([time_plane, rot_cd_plane, blocker_plane], axis=0)
 
     return jnp.transpose(
         jnp.concatenate(
@@ -407,10 +419,26 @@ def build_def_spatial(obs: DefObs) -> jax.Array:
         1.0, obs.max_turns.astype(jnp.float32)
     )
     time_plane = jnp.full((GRID_SIZE, GRID_SIZE), time_frac, dtype=jnp.float32)
-    cd_plane = _stamp_unit_scalar(
-        obs.ally_pos, obs.ally_alive, obs.ally_cd.astype(jnp.float32) / _DEF_MAX_FIRE_CD
+    rot_cd_plane = _stamp_unit_scalar(
+        obs.ally_pos, obs.ally_alive, obs.ally_rot_cd.astype(jnp.float32) / _DEF_MAX_ROT_CD
     )
-    extra = jnp.stack([time_plane, cd_plane], axis=0)
+    move_cd_plane = _stamp_unit_scalar(
+        obs.ally_pos, obs.ally_alive, obs.ally_move_cd.astype(jnp.float32) / _VIP_MAX_MOVE_CD
+    )
+    is_live_guard = obs.ally_alive & (~_DEF_IS_VIP_BOOL)
+    blocker_plane = _stamp_unit_scalar(
+        obs.ally_pos,
+        is_live_guard,
+        (obs.ally_stationary >= DEF_BLOCKER_TURNS).astype(jnp.float32),
+    )
+    stat_frac_plane = _stamp_unit_scalar(
+        obs.ally_pos,
+        is_live_guard,
+        jnp.minimum(obs.ally_stationary.astype(jnp.float32) / _DEF_MAX_STAT_TURNS, 1.0),
+    )
+    extra = jnp.stack(
+        [time_plane, rot_cd_plane, move_cd_plane, blocker_plane, stat_frac_plane], axis=0
+    )
 
     return jnp.transpose(
         jnp.concatenate(
@@ -440,7 +468,7 @@ def _setup_valid_guard_spawn_mask(obs: SetupObs) -> jax.Array:
 
 def build_setup_spatial(obs: SetupObs) -> jax.Array:
     """Unpack SetupObs -> pure-spatial (30, 30, SETUP_OBS_CHANNELS) float32."""
-    is_spawn = obs.phase == PHASE_SPAWN_DEF
+    is_spawn = (obs.phase == PHASE_SPAWN_DEF) | (obs.phase == PHASE_PLACE_VIP)
     reachable = _unpack_bool_grid(obs.reachable_bits)
     wall_group = _unpack_bool_grid(obs.wall_group_bits)
     wall_adj = dilate_8(wall_group) & _setup_valid_wall_mask(obs)
@@ -594,7 +622,7 @@ def init_atk_params(key: jax.Array, cfg: NetConfig | None = None) -> dict:
     c_f = cfg.fine_channels
     k_bb, k_act, k_val = jax.random.split(key, 3)
     p = _init_unet_backbone(k_bb, ATK_OBS_CHANNELS, cfg)
-    p["action_head"] = _init_mlp_head(k_act, c_f, 2 * c_f, N_ACTIONS)
+    p["action_head"] = _init_mlp_head(k_act, c_f, 2 * c_f, N_PLAY_HEAD_LOGITS)
     p["value_head"] = _init_mlp_head(k_val, 2 * c_f, 2 * c_f, 1)
     return p
 
@@ -606,8 +634,8 @@ def init_def_params(key: jax.Array, cfg: NetConfig | None = None) -> dict:
     c_f = cfg.fine_channels
     k_bb, k_vip, k_grd, k_val = jax.random.split(key, 4)
     p = _init_unet_backbone(k_bb, DEF_OBS_CHANNELS, cfg)
-    p["vip_action_head"] = _init_mlp_head(k_vip, c_f, 2 * c_f, N_ACTIONS)
-    p["guard_action_head"] = _init_mlp_head(k_grd, c_f, 2 * c_f, N_ACTIONS)
+    p["vip_action_head"] = _init_mlp_head(k_vip, c_f, 2 * c_f, N_PLAY_HEAD_LOGITS)
+    p["guard_action_head"] = _init_mlp_head(k_grd, c_f, 2 * c_f, N_PLAY_HEAD_LOGITS)
     p["value_head"] = _init_mlp_head(k_val, 2 * c_f, 2 * c_f, 1)
     return p
 
@@ -807,84 +835,90 @@ def forward_setup(setup_params: dict, setup_obs: SetupObs, cfg: NetConfig):
     return wall_raw, ng_logit, spawn_raw, val_logit
 
 
-# --- Target-Gated Legal Masks (Play) ---
+# --- Factorized Move + Rotate Legal Masks (Play) ---
 
-def _can_hit_along_ray(
-    grid: jax.Array,
-    enemy_heat: jax.Array,
-    ally_pos: jax.Array,
-    ally_facing: jax.Array,
-) -> jax.Array:
-    pos = ally_pos.astype(jnp.int32)
-    sf = ally_facing.astype(jnp.int32)
-    sy, sx = pos[:, 0], pos[:, 1]
-    dy, dx = _DIR_DY[sf], _DIR_DX[sf]
-
-    clear = jnp.ones(sf.shape, dtype=jnp.bool_)
-    can_hit = jnp.zeros(sf.shape, dtype=jnp.bool_)
-    for step_k in range(1, FIRE_RANGE + 1):
-        ry = sy + dy * step_k
-        rx = sx + dx * step_k
-        in_b = (ry >= 0) & (ry < GRID_SIZE) & (rx >= 0) & (rx < GRID_SIZE)
-        ry_c = jnp.clip(ry, 0, GRID_SIZE - 1)
-        rx_c = jnp.clip(rx, 0, GRID_SIZE - 1)
-        clear = clear & in_b & (grid[ry_c, rx_c] == TILE_EMPTY)
-        has_enemy = jnp.any(enemy_heat[:, :, ry_c, rx_c] != 0, axis=(0, 1))
-        can_hit = can_hit | (clear & has_enemy)
-    return can_hit
+def _rot_legal_mask(ally_rot_cd: jax.Array) -> jax.Array:
+    """Return (K, N_ROT_ACTIONS) bool: all 5 when off cooldown, only ROT_KEEP when on cooldown."""
+    can_rot = ally_rot_cd == 0
+    all_rot = jnp.ones((ally_rot_cd.shape[0], N_ROT_ACTIONS), dtype=jnp.bool_)
+    only_keep = jnp.zeros((ally_rot_cd.shape[0], N_ROT_ACTIONS), dtype=jnp.bool_).at[:, ROT_KEEP].set(True)
+    return jnp.where(can_rot[:, None], all_rot, only_keep)
 
 
-def _atk_play_legal_mask(obs: AtkObs) -> jax.Array:
-    can_fire = (obs.ally_cd == 0) & _can_hit_along_ray(
-        obs.known_grid, obs.enemy_heat, obs.ally_pos, obs.ally_facing
+def _atk_play_legal_masks(obs: AtkObs):
+    move_legal = jnp.ones((MAX_ATTACKERS, N_MOVE_ACTIONS), dtype=jnp.bool_)
+    rot_legal = _rot_legal_mask(obs.ally_rot_cd)
+    return move_legal, rot_legal
+
+
+def _def_play_legal_masks(obs: DefObs):
+    # Compute which of the 8 move dirs are open for each defender (for forced-move check)
+    pos = obs.ally_pos.astype(jnp.int32)
+    cy = pos[:, 0:1]  # (K, 1)
+    cx = pos[:, 1:2]
+    ny = cy + _MOVE_DY[None, :]  # (K, 8)
+    nx = cx + _MOVE_DX[None, :]
+    in_b = (ny >= 0) & (ny < GRID_SIZE) & (nx >= 0) & (nx < GRID_SIZE)
+    ny_c = jnp.clip(ny, 0, GRID_SIZE - 1)
+    nx_c = jnp.clip(nx, 0, GRID_SIZE - 1)
+    tile_ok = obs.grid[ny_c, nx_c] == TILE_EMPTY
+    side_a_ok = obs.grid[jnp.broadcast_to(cy, ny_c.shape), nx_c] == TILE_EMPTY
+    side_b_ok = obs.grid[ny_c, jnp.broadcast_to(cx, nx_c.shape)] == TILE_EMPTY
+    corner_ok = side_a_ok | side_b_ok
+
+    eye = jnp.eye(MAX_DEFENDERS, dtype=jnp.bool_)
+    other_alive = (~eye) & obs.ally_alive[None, :]
+    hits_ally = jnp.any(
+        (ny_c[:, None, :] == pos[None, :, 0:1])
+        & (nx_c[:, None, :] == pos[None, :, 1:2])
+        & other_alive[:, :, None],
+        axis=1,
     )
-    legal = jnp.ones((MAX_ATTACKERS, N_ACTIONS), dtype=jnp.bool_)
-    return legal.at[:, ACTION_FIRE].set(can_fire)
+    dir_open = in_b & tile_ok & corner_ok & (~hits_ally)  # (K, 8)
+    has_open_dir = jnp.any(dir_open, axis=-1)
 
-
-def _def_play_legal_mask(obs: DefObs) -> jax.Array:
-    can_fire = (
-        (obs.ally_cd == 0)
-        & (~_DEF_IS_VIP_BOOL)
-        & _can_hit_along_ray(obs.grid, obs.enemy_heat, obs.ally_pos, obs.ally_facing)
+    # Start with all 9 move actions legal
+    move_legal = jnp.ones((MAX_DEFENDERS, N_MOVE_ACTIONS), dtype=jnp.bool_)
+    # VIP (or any unit) on movement cooldown: only ACTION_STAY is legal
+    only_stay = jnp.zeros((MAX_DEFENDERS, N_MOVE_ACTIONS), dtype=jnp.bool_).at[:, ACTION_STAY].set(True)
+    move_legal = jnp.where((obs.ally_move_cd > 0)[:, None], only_stay, move_legal)
+    # Non-VIP guard forced to move after DEF_BLOCKER_TURNS + DEF_BLOCKER_MAX_TURNS stationary turns
+    forced_move = (
+        (~_DEF_IS_VIP_BOOL)
+        & (obs.ally_move_cd == 0)
+        & (obs.ally_stationary >= (DEF_BLOCKER_TURNS + DEF_BLOCKER_MAX_TURNS))
+        & has_open_dir
     )
-    legal = jnp.ones((MAX_DEFENDERS, N_ACTIONS), dtype=jnp.bool_)
-    return legal.at[:, ACTION_FIRE].set(can_fire)
+    forced_mask = jnp.concatenate([dir_open, jnp.zeros((MAX_DEFENDERS, 1), dtype=jnp.bool_)], axis=-1)
+    move_legal = jnp.where(forced_move[:, None], forced_mask, move_legal)
 
-
-def _play_magnet_logp(legal: jax.Array, kind: str) -> jax.Array:
-    if kind == "uniform":
-        n_legal = jnp.maximum(jnp.sum(legal, axis=-1, keepdims=True).astype(jnp.float32), 1.0)
-        return jnp.where(legal, -jnp.log(n_legal), -1e9)
-    if kind == "low_fire":
-        can_fire = legal[:, ACTION_FIRE : ACTION_FIRE + 1]
-        fire_mass = jnp.where(can_fire, 0.01, 0.0)
-        non_fire_p = (1.0 - fire_mass) / float(N_MOVE_DIRS + 4)
-        probs = jnp.concatenate(
-            [jnp.broadcast_to(non_fire_p, (legal.shape[0], N_MOVE_DIRS + 4)), fire_mass],
-            axis=-1,
-        )
-        return jnp.where(legal, jnp.log(jnp.maximum(probs, 1e-12)), -1e9)
-    can_fire = legal[:, ACTION_FIRE : ACTION_FIRE + 1]
-    return jnp.where(can_fire, _MAG_HIER_FIRE_LP, _MAG_HIER_NOFIRE_LP)
+    rot_legal = _rot_legal_mask(obs.ally_rot_cd)
+    return move_legal, rot_legal
 
 
 # --- Action Sampling ---
 
+def _sample_factorized_play(play_logits: jax.Array, move_legal: jax.Array, rot_legal: jax.Array, key: jax.Array):
+    k_move, k_rot = jax.random.split(key, 2)
+    move_logits = jnp.where(move_legal, play_logits[:, :N_MOVE_ACTIONS], -1e9)
+    rot_logits = jnp.where(rot_legal, play_logits[:, N_MOVE_ACTIONS:], -1e9)
+    move_act = jax.random.categorical(k_move, move_logits, axis=-1).astype(jnp.int32)
+    rot_act = jax.random.categorical(k_rot, rot_logits, axis=-1).astype(jnp.int32)
+    return move_act * N_ROT_ACTIONS + rot_act
+
+
 def sample_atk_play(play_logits: jax.Array, obs: AtkObs, key: jax.Array):
     zeros = jnp.zeros((MAX_AGENTS,), dtype=jnp.int32)
-    legal = _atk_play_legal_mask(obs)
-    masked = jnp.where(legal, play_logits, -1e9)
-    active_actions = jax.random.categorical(key, masked, axis=-1).astype(jnp.int32)
+    move_legal, rot_legal = _atk_play_legal_masks(obs)
+    active_actions = _sample_factorized_play(play_logits, move_legal, rot_legal, key)
     actions = zeros.at[:MAX_ATTACKERS].set(active_actions)
     return actions, jnp.any(obs.ally_alive)
 
 
 def sample_def_play(play_logits: jax.Array, obs: DefObs, key: jax.Array):
     zeros = jnp.zeros((MAX_AGENTS,), dtype=jnp.int32)
-    legal = _def_play_legal_mask(obs)
-    masked = jnp.where(legal, play_logits, -1e9)
-    active_actions = jax.random.categorical(key, masked, axis=-1).astype(jnp.int32)
+    move_legal, rot_legal = _def_play_legal_masks(obs)
+    active_actions = _sample_factorized_play(play_logits, move_legal, rot_legal, key)
     actions = zeros.at[MAX_ATTACKERS:].set(active_actions)
     return actions, jnp.any(obs.ally_alive)
 
@@ -923,8 +957,9 @@ def sample_setup(
     wall_act_0 = cell_idx * N_WALL_TYPES + variant
     wall_actions = zeros.at[0].set(wall_act_0).at[1].set(new_group.astype(jnp.int32))
 
-    # PHASE_SPAWN_DEF
-    spawn_mask = _setup_valid_guard_spawn_mask(obs)
+    # PHASE_PLACE_VIP / PHASE_SPAWN_DEF (unified spawn head)
+    is_place_vip = obs.phase == PHASE_PLACE_VIP
+    spawn_mask = jnp.where(is_place_vip, ~_IN_VIP_FORBIDDEN, _setup_valid_guard_spawn_mask(obs))
     spawn_logits = jnp.where(spawn_mask[:, :, None], spawn_raw, -1e9).reshape(-1)
     spawn_idx = jax.random.categorical(k_spawn, spawn_logits).astype(jnp.int32)
     spawn_actions = zeros.at[0].set(spawn_idx)
@@ -936,34 +971,57 @@ def sample_setup(
 
 # --- Exact Action Evaluation (PPO + Reverse KL + Magnet) ---
 
+def _eval_head_stats(logits: jax.Array, ref_logits: jax.Array, legal: jax.Array, chosen: jax.Array, can_act_f: jax.Array):
+    lp = jax.nn.log_softmax(jnp.where(legal, logits, -1e9), axis=-1)
+    p = jnp.where(legal, jnp.exp(lp), 0.0)
+    ref_lp = jax.nn.log_softmax(jnp.where(legal, ref_logits, -1e9), axis=-1)
+    n_legal = jnp.maximum(jnp.sum(legal, axis=-1, keepdims=True).astype(jnp.float32), 1.0)
+    mag_lp = jnp.where(legal, -jnp.log(n_legal), -1e9)
+
+    idx = jnp.arange(legal.shape[0])
+    logp = jnp.sum(can_act_f * lp[idx, chosen])
+    old_logp = jnp.sum(can_act_f * ref_lp[idx, chosen])
+    kl_data = jnp.sum(
+        can_act_f * jnp.sum(jnp.where(legal, p * (lp - ref_lp), 0.0), axis=-1)
+    )
+    kl_mag = jnp.sum(
+        can_act_f * jnp.sum(jnp.where(legal, p * (lp - mag_lp), 0.0), axis=-1)
+    )
+    ent = jnp.sum(
+        can_act_f * (-jnp.sum(jnp.where(legal, p * lp, 0.0), axis=-1))
+    )
+    return logp, old_logp, kl_data, kl_mag, ent
+
+
 def _eval_play_common(
     play_logits: jax.Array,
     ref_play_logits: jax.Array,
-    legal_play: jax.Array,
+    move_legal: jax.Array,
+    rot_legal: jax.Array,
     can_act: jax.Array,
     active_acts: jax.Array,
     magnet_kind: str,
 ):
+    del magnet_kind  # uniform magnet over legal move & rotate actions
     can_act_f = can_act.astype(jnp.float32)
-    lp_play = jax.nn.log_softmax(jnp.where(legal_play, play_logits, -1e9), axis=-1)
-    p_play = jnp.where(legal_play, jnp.exp(lp_play), 0.0)
-    ref_lp_play = jax.nn.log_softmax(jnp.where(legal_play, ref_play_logits, -1e9), axis=-1)
-    mag_lp_play = _play_magnet_logp(legal_play, magnet_kind)
+    move_acts = jnp.clip(active_acts // N_ROT_ACTIONS, 0, N_MOVE_ACTIONS - 1)
+    rot_acts = jnp.clip(active_acts % N_ROT_ACTIONS, 0, N_ROT_ACTIONS - 1)
 
-    idx = jnp.arange(legal_play.shape[0])
-    clipped_acts = jnp.clip(active_acts, 0, N_ACTIONS - 1)
-    logp = jnp.sum(can_act_f * lp_play[idx, clipped_acts])
-    old_logp = jnp.sum(can_act_f * ref_lp_play[idx, clipped_acts])
-    kl_data = jnp.sum(
-        can_act_f * jnp.sum(jnp.where(legal_play, p_play * (lp_play - ref_lp_play), 0.0), axis=-1)
+    m_stats = _eval_head_stats(
+        play_logits[:, :N_MOVE_ACTIONS],
+        ref_play_logits[:, :N_MOVE_ACTIONS],
+        move_legal,
+        move_acts,
+        can_act_f,
     )
-    kl_mag = jnp.sum(
-        can_act_f * jnp.sum(jnp.where(legal_play, p_play * (lp_play - mag_lp_play), 0.0), axis=-1)
+    r_stats = _eval_head_stats(
+        play_logits[:, N_MOVE_ACTIONS:],
+        ref_play_logits[:, N_MOVE_ACTIONS:],
+        rot_legal,
+        rot_acts,
+        can_act_f,
     )
-    ent = jnp.sum(
-        can_act_f * (-jnp.sum(jnp.where(legal_play, p_play * lp_play, 0.0), axis=-1))
-    )
-    return logp, old_logp, kl_data, kl_mag, ent
+    return tuple(m + r for m, r in zip(m_stats, r_stats))
 
 
 def eval_atk_play_single(
@@ -971,12 +1029,14 @@ def eval_atk_play_single(
     ref_play_logits: jax.Array,
     obs: AtkObs,
     actions: jax.Array,
-    magnet_kind: str = "hierarchical",
+    magnet_kind: str = "uniform",
 ):
+    move_legal, rot_legal = _atk_play_legal_masks(obs)
     return _eval_play_common(
         play_logits,
         ref_play_logits,
-        _atk_play_legal_mask(obs),
+        move_legal,
+        rot_legal,
         obs.ally_alive,
         actions[:MAX_ATTACKERS],
         magnet_kind,
@@ -988,12 +1048,14 @@ def eval_def_play_single(
     ref_play_logits: jax.Array,
     obs: DefObs,
     actions: jax.Array,
-    magnet_kind: str = "hierarchical",
+    magnet_kind: str = "uniform",
 ):
+    move_legal, rot_legal = _def_play_legal_masks(obs)
     return _eval_play_common(
         play_logits,
         ref_play_logits,
-        _def_play_legal_mask(obs),
+        move_legal,
+        rot_legal,
         obs.ally_alive,
         actions[MAX_ATTACKERS:],
         magnet_kind,
@@ -1089,9 +1151,11 @@ def eval_setup_single(
     w_kl_m = ng_kl_m + c_kl_m + jnp.where(is_oneway, jnp.sum(d_p * (d_lp + math.log(4.0))), 0.0)
     w_ent = ng_ent + c_ent + jnp.where(is_oneway, -jnp.sum(d_p * d_lp), 0.0)
 
-    # --- PHASE_SPAWN_DEF ---
+    # --- PHASE_PLACE_VIP / PHASE_SPAWN_DEF (unified spawn head) ---
+    is_place_vip = obs.phase == PHASE_PLACE_VIP
+    spawn_2d = jnp.where(is_place_vip, ~_IN_VIP_FORBIDDEN, _setup_valid_guard_spawn_mask(obs))
     spawn_mask = jnp.broadcast_to(
-        _setup_valid_guard_spawn_mask(obs)[:, :, None], (GRID_SIZE, GRID_SIZE, 4)
+        spawn_2d[:, :, None], (GRID_SIZE, GRID_SIZE, 4)
     ).reshape(-1)
     spawn_act = jnp.clip(actions[0], 0, GRID_SIZE * GRID_SIZE * 4 - 1)
     s_logp, s_old_logp, s_kl_d, s_kl_m, s_ent = _masked_cat_stats(

@@ -30,21 +30,25 @@ N_MOVE_DIRS = 8
 MOVE_DY = (-1, 0, 1, 0, -1, 1, 1, -1)
 MOVE_DX = (0, 1, 0, -1, 1, 1, -1, -1)
 
-# Play-phase actions:
-# 0..7  = move N/E/S/W/NE/SE/SW/NW (keeps facing; diagonal blocked if both side-sharing tiles are walls)
-# 8..11 = rotate to face N/E/S/W
-# 12    = fire along facing ray (non-VIP only; lethal vs flanked enemy or VIP from any angle)
-ACTION_ROT_START = N_MOVE_DIRS
-ACTION_FIRE = 12
-N_ACTIONS = 13
+# Play-phase factorized actions:
+#   move_act in 0..8: 0..7 = move N/E/S/W/NE/SE/SW/NW, 8 = stay
+#   rot_act  in 0..4: 0..3 = rotate to face N/E/S/W,   4 = keep facing
+# Packed into a single int32 per unit: act = move_act * N_ROT_ACTIONS + rot_act
+ACTION_STAY = N_MOVE_DIRS
+N_MOVE_ACTIONS = N_MOVE_DIRS + 1  # 9
+ROT_KEEP = 4
+N_ROT_ACTIONS = 5
+N_PLAY_ACTIONS = N_MOVE_ACTIONS * N_ROT_ACTIONS  # 45
 
-# Asymmetric combat parameters
-FIRE_RANGE = 3        # Cardinal ray length in cells (hits hallway from 2-deep alcove)
-ALLIES_BLOCK_FIRE = False  # If True, living teammates block shots (never friendly fire)
-ATK_FIRE_COOLDOWN = 1 # Attacker turns before firing again
-DEF_FIRE_COOLDOWN = 2 # Defender guard turns before firing again
-HEATMAP_DECAY = 0.85  # Per-turn decay for shared team last-seen enemy heatmaps
-VIS_RECENCY_DECAY = 0.95  # Per-turn decay for shared team vision recency / freshness maps
+# Asymmetric movement / rotation / blocker combat parameters
+ATK_ROT_COOLDOWN = 3       # Attacker turns before rotating again (once every 4 turns)
+DEF_ROT_COOLDOWN = 1       # Defender guard turns before rotating again (every other turn)
+VIP_ROT_COOLDOWN = 0       # VIP has no cooldown on turning
+VIP_MOVE_COOLDOWN = 1      # VIP turns before moving again (every other turn)
+DEF_BLOCKER_TURNS = 2      # Consecutive stationary turns for a guard to become a blocker
+DEF_BLOCKER_MAX_TURNS = 4  # Max turns as a blocker before guard is forced to move
+HEATMAP_DECAY = 0.85       # Per-turn decay for shared team last-seen enemy heatmaps
+VIS_RECENCY_DECAY = 0.95   # Per-turn decay for shared team vision recency / freshness maps
 
 # Block wall tile types (uint8)
 TILE_EMPTY = 0
@@ -58,10 +62,13 @@ N_TILE_TYPES = 7
 N_WALL_TYPES = N_TILE_TYPES - 1  # 6 placeable wall variants (tiles 1..6)
 
 # Episode phases
-PHASE_PLACE_VIP = 0  # Attack places the Defense VIP outside the spawn + buffer zone
+PHASE_PLACE_VIP = 0  # Defense places its VIP outside the spawn + buffer zone (when DEF_PLACES_VIP=True)
 PHASE_WALLS = 1      # Defense places walls in batches of WALLS_PER_SETUP_TURN around the VIP
 PHASE_SPAWN_DEF = 2  # Defense places remaining guards on reachable cells outside spawn
-PHASE_PLAY = 3       # Alternating movement/rotation/fire turns
+PHASE_PLAY = 3       # Alternating simultaneous move+rotate turns
+
+# VIP placement mode: False = random in reset(), True = Defense setup net places VIP in PHASE_PLACE_VIP
+DEF_PLACES_VIP = False
 
 # Winner codes
 WINNER_NONE = -1
@@ -76,7 +83,7 @@ BUDGET_ONEWAY = 12
 WALL_BUDGET = (BUDGET_OPAQUE, BUDGET_GLASS_2WAY, BUDGET_ONEWAY)
 TOTAL_WALL_BUDGET = BUDGET_OPAQUE + BUDGET_GLASS_2WAY + BUDGET_ONEWAY
 WALL_SETUP_TURNS = TOTAL_WALL_BUDGET // WALLS_PER_SETUP_TURN
-TOTAL_SETUP_TURNS = WALL_SETUP_TURNS + (MAX_DEFENDERS - 1)  # walls + guards (VIP is random in reset)
+TOTAL_SETUP_TURNS = (1 if DEF_PLACES_VIP else 0) + WALL_SETUP_TURNS + (MAX_DEFENDERS - 1)
 
 # Dedicated setup net & map reuse defaults
 SETUP_REUSE = 4                   # Independent playouts per built defense setup

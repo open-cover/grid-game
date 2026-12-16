@@ -11,7 +11,7 @@ import jax.numpy as jnp
 
 from config import (
     N_AGENTS,
-    N_ACTIONS,
+    N_PLAY_ACTIONS,
     N_WALL_TYPES,
     PHASE_PLACE_VIP,
     PHASE_WALLS,
@@ -33,7 +33,7 @@ def _random_actions(state, key):
     k_play, k_wall, k_dir, k_spawn, k_sface = jax.random.split(key, 5)
     zeros = jnp.zeros((N_AGENTS,), dtype=jnp.int32)
 
-    play_acts = jax.random.randint(k_play, (N_AGENTS,), 0, N_ACTIONS, dtype=jnp.int32)
+    play_acts = jax.random.randint(k_play, (N_AGENTS,), 0, N_PLAY_ACTIONS, dtype=jnp.int32)
 
     # Random valid 1-wall stroke action (start new group for benchmark)
     w_mask = valid_wall_cell_mask(state).reshape(-1)
