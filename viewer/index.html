@@ -300,9 +300,9 @@
         <div class="leg-item"><span class="swatch" style="background:rgba(56,232,255,0.35); border:1px solid #38e8ff;"></span>2-way glass</div>
         <div class="leg-item"><span class="swatch" style="background:linear-gradient(90deg,rgba(56,232,255,0.28) 70%,#38e8ff 70%);"></span>1-way glass</div>
         <div class="leg-item"><span class="swatch" style="background:rgba(77,163,255,0.18); border:1px dashed #4da3ff;"></span>Atk spawn</div>
-        <div class="leg-item"><span class="swatch" style="background:#4da3ff; border-radius:50%;"></span>Attacker</div>
-        <div class="leg-item"><span class="swatch" style="background:#ff5c6c; border-radius:50%;"></span>Def Guard</div>
-        <div class="leg-item"><span class="swatch" style="background:#facc15; border-radius:50%; border:1px solid #fff;"></span>Def VIP</div>
+        <div class="leg-item"><span style="color:#4da3ff; font-family:monospace; font-size:15px; line-height:1;">&#x263A;&#xFE0E;</span>Attacker</div>
+        <div class="leg-item"><span style="color:#ff5c6c; font-family:monospace; font-size:15px; line-height:1;">&#x263A;&#xFE0E;</span>Def Guard</div>
+        <div class="leg-item"><span style="color:#facc15; font-family:monospace; font-size:15px; line-height:1;">&#x263A;&#xFE0E;</span>Def VIP</div>
         <div class="leg-item"><span class="swatch" style="background:transparent; border:2px solid #38e8ff; border-radius:50%;"></span>Stunned</div>
       </div>
       <div class="hint">
@@ -942,32 +942,17 @@ function render() {
       ctx.stroke();
     }
 
-    // VIP outer halo
-    if (isVip) {
-      ctx.beginPath();
-      ctx.arc(cx, cy, r + 2, 0, Math.PI * 2);
-      ctx.strokeStyle = "#ffffff";
-      ctx.lineWidth = 1.6;
-      ctx.stroke();
-    }
-
-    // Body
-    ctx.beginPath();
-    ctx.arc(cx, cy, r, 0, Math.PI * 2);
+    // Dwarf Fortress hollow ASCII smiley (CP437 0x01 / U+263A), no fill, mouth oriented toward facing
+    // Normal upright ☺ has its mouth at the bottom (South = angle Math.PI/2), so rotate by (angle - Math.PI/2)
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(angle - Math.PI / 2);
     ctx.fillStyle = isAtk ? "#4da3ff" : (isVip ? "#facc15" : "#ff5c6c");
-    ctx.fill();
-    ctx.strokeStyle = "#0b0e14";
-    ctx.lineWidth = 1.2;
-    ctx.stroke();
-
-    // Facing pointer
-    ctx.beginPath();
-    ctx.moveTo(cx + Math.cos(angle) * (r * 1.15), cy + Math.sin(angle) * (r * 1.15));
-    ctx.lineTo(cx + Math.cos(angle + 2.3) * (r * 0.55), cy + Math.sin(angle + 2.3) * (r * 0.55));
-    ctx.lineTo(cx + Math.cos(angle - 2.3) * (r * 0.55), cy + Math.sin(angle - 2.3) * (r * 0.55));
-    ctx.closePath();
-    ctx.fillStyle = isVip ? "#111520" : "#ffffff";
-    ctx.fill();
+    ctx.font = `bold ${Math.round(cell * 1.18)}px "DejaVu Sans Mono", "Courier New", monospace`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("\u263A\uFE0E", 0, cell * 0.04);
+    ctx.restore();
   }
 }
 

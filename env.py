@@ -391,6 +391,38 @@ def _apply_wall_batch(state: EnvState, wall_actions: jax.Array):
     return new_grid, new_budget
 
 
+def _has_target_in_fire_ray(
+    grid: jax.Array,
+    pos: jax.Array,
+    facing: jax.Array,
+    alive: jax.Array,
+    team: jax.Array,
+) -> jax.Array:
+    """Return (N_AGENTS,) bool: whether each agent's clear firing ray contains a living enemy."""
+    sy = pos[:, 0]
+    sx = pos[:, 1]
+    dy = _DIR_DY[facing]
+    dx = _DIR_DX[facing]
+    is_enemy = alive[None, :] & (team[:, None] != team[None, :])
+    ey = pos[None, :, 0]
+    ex = pos[None, :, 1]
+
+    clear = jnp.ones((N_AGENTS,), dtype=jnp.bool_)
+    can_hit = jnp.zeros((N_AGENTS,), dtype=jnp.bool_)
+    for step_k in range(1, FIRE_RANGE + 1):
+        ry = sy + dy * step_k
+        rx = sx + dx * step_k
+        in_b = (ry >= 0) & (ry < GRID_SIZE) & (rx >= 0) & (rx < GRID_SIZE)
+        ry_c = jnp.clip(ry, 0, GRID_SIZE - 1)
+        rx_c = jnp.clip(rx, 0, GRID_SIZE - 1)
+        clear = clear & in_b & (grid[ry_c, rx_c] == TILE_EMPTY)
+        enemy_here = jnp.any(
+            (ey == ry_c[:, None]) & (ex == rx_c[:, None]) & is_enemy, axis=1
+        )
+        can_hit = can_hit | (clear & enemy_here)
+    return can_hit
+
+
 def _resolve_fire(
     grid: jax.Array,
     pos: jax.Array,
@@ -587,7 +619,16 @@ def step(state: EnvState, actions: jax.Array) -> EnvState:
 
     is_move = can_act & (actions < N_MOVE_DIRS)
     is_rot = can_act & (actions >= ACTION_ROT_START) & (actions < ACTION_FIRE)
-    is_fire = can_act & (actions == ACTION_FIRE) & (state.fire_cd == 0) & (~_IS_VIP)
+    can_hit_fire = _has_target_in_fire_ray(
+        state.grid, state.pos, state.facing, state.alive, state.team
+    )
+    is_fire = (
+        can_act
+        & (actions == ACTION_FIRE)
+        & (state.fire_cd == 0)
+        & (~_IS_VIP)
+        & can_hit_fire
+    )
 
     p_facing = jnp.where(is_rot, actions - ACTION_ROT_START, state.facing)
 

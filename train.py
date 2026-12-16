@@ -1,18 +1,15 @@
-"""High-throughput pure-JAX Ataraxos self-play training harness for the 30x30 VIP grid game.
+"""High-throughput pure-JAX Ataraxos dual-network self-play trainer for the 30x30 VIP game.
 
-Ataraxos recipe (arXiv 2511.07312):
-- Near-on-policy clipped PPO (1 epoch per iteration)
-- Reverse KL to data-collection policy: kl_coef * KL(pi_theta || pi_data)
-- Annealed reverse KL to magnet policy: alpha_t * KL(pi_theta || rho)
-- Terminal-only win/loss rewards, alternating-team TD(td_lambda) & GAE(gae_lambda)
-- Static-shape top-k advantage filtering (4x less learner forward/backward compute)
-- Global grad-norm clipping, power-law LR & temperature schedules, EMA weights
-
-100% on-device JIT-compiled iteration (rollout -> GAE -> top-k gather -> minibatch SGD -> EMA)
-with buffer donation and ~7.2 KB compact observations for maximum RTX 4090 throughput.
+Completely separate Attack and Defense networks, observations, trajectories, and GAE:
+- Attack net (`params["atk"]`) trains ONLY on Attack's `AtkObs` trajectory, bootstrapping
+  strictly against Attack's own next value estimate (`V_atk(t) -> V_atk(t_next_atk)`).
+- Defense net (`params["def"]`) trains ONLY on Defense's `DefObs` trajectory, bootstrapping
+  strictly against Defense's own next value estimate (`V_def(t) -> V_def(t_next_def)`).
+- Zero cross-team value bootstrapping, zero cross-team sign flips, zero aux-reward bleed.
+- Independent AdamW optimizers, top-k advantage filtering, and per-phase setup reservations.
 
 Example (RTX 4090):
-    .venv/bin/python train.py --run runs/exp1 --size base --num-envs 2048 --rollout-steps 128 --minibatch 4096
+    .venv/bin/python train.py --run runs/exp8 --size small --num-envs 1024 --rollout-steps 128 --minibatch 4096
 
 Example (laptop CPU smoke test):
     .venv/bin/python train.py --run runs/smoke --size tiny --num-envs 8 --rollout-steps 32 --minibatch 64 --iters 3
@@ -22,7 +19,6 @@ import argparse
 import dataclasses
 from dataclasses import dataclass
 import json
-import math
 import os
 import pickle
 import time
@@ -30,7 +26,6 @@ from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 
 from config import (
     ACTION_FIRE,
@@ -44,6 +39,7 @@ from config import (
     PHASE_WALLS,
     SPAWN_SIZE,
     TEAM_ATTACK,
+    TEAM_DEFEND,
     VIP_INDEX,
     WINNER_ATTACK,
     WINNER_DEFEND,
@@ -51,21 +47,28 @@ from config import (
 from env import EnvState, auto_reset_step, reset as env_reset
 from policy import (
     NET_SIZES,
-    CompactObs,
+    AtkObs,
+    DefObs,
     NetConfig,
     count_params,
-    eval_action_single,
-    eval_play_single,
-    eval_wall_single,
-    extract_compact_obs,
-    forward_backbone,
+    eval_atk_action_single,
+    eval_atk_play_single,
+    eval_def_action_single,
+    eval_def_play_single,
+    extract_atk_obs,
+    extract_def_obs,
+    forward_atk_backbone,
+    forward_def_backbone,
     init_policy_params,
+    readout_guard_spawn,
     readout_play_value,
-    readout_spawn,
     readout_value,
+    readout_vip_place,
     readout_wall,
-    sample_from_logits,
-    sample_play_only,
+    sample_atk_full,
+    sample_atk_play_only,
+    sample_def_full,
+    sample_def_play_only,
 )
 
 
@@ -76,10 +79,10 @@ class TrainConfig:
     bf16: str = "auto"            # auto | true | false
     seed: int = 0
 
-    # Vectorized rollout & batching (tuned for RTX 4090 24GB)
+    # Vectorized rollout & batching
     num_envs: int = 2048
-    rollout_steps: int = 128      # 2048 * 128 = 262,144 env steps/iter -> 65,536 kept @ 0.75 filter
-    minibatch: int = 4096         # kept decisions per gradient step (16 grad steps/iter)
+    rollout_steps: int = 128      # 2048 * 128 = 262,144 env steps/iter -> 32,768 atk + 32,768 def kept
+    minibatch: int = 4096
     max_turns: int = DEFAULT_MAX_TURNS
 
     # Ataraxos PPO + KL + Magnet hyperparameters
@@ -89,7 +92,7 @@ class TrainConfig:
     policy_coef: float = 1.0
     vf_coef: float = 1.0
     kl_coef: float = 0.1
-    magnet: str = "hierarchical"  # hierarchical | uniform
+    magnet: str = "hierarchical"  # hierarchical | low_fire | uniform
 
     # Power-law schedules: clip(coef / (step + 1)^decay, floor, ceil)
     temperature_coef: float = 0.05
@@ -100,7 +103,7 @@ class TrainConfig:
     lr_decay: float = 1.1
     lr_ceil: float = 3e-4
     lr_floor: float = 5e-6
-    schedule_decisions: float = 5e6  # decisions per schedule step (0 = count iterations)
+    schedule_decisions: float = 5e6
 
     # Optimizer, filtering, EMA
     weight_decay: float = 0.0
@@ -109,21 +112,22 @@ class TrainConfig:
     adv_filt_thresh: float = 0.01
     ema_decay: float = 0.995
 
-    # Non-discrete terminal survival/speed bonus (0 = binary win/loss; e.g. 0.30 ->
-    # VIP kill pays Attack 0.70 + 0.30*(1 - t/T), Defense 0.30*(t/T); Defense win pays 1.0)
+    # Non-discrete terminal survival/speed bonus (0 = binary win/loss)
     timer_bonus: float = 0.0
-    per_phase_filter: bool = True  # reserve dedicated setup minibatch(es) in top-k filtering
+    per_phase_filter: bool = True
 
-    # Annealed auxiliary shaping rewards (0 = off; smooth hyperbolic decay 1/(1 + dec/half_dec) -> 0, never hits 0)
-    aux_explore_coef: float = 0.0
-    aux_kill_coef: float = 0.0    # reward per enemy killed during PHASE_PLAY (both teams, zero-sum)
-    aux_miss_coef: float = 0.0    # penalty per missed shot during PHASE_PLAY (both teams, annealed)
-    aux_spawn_coef: float = 0.0   # reward for all living Attackers being outside [0:SPAWN_SIZE, 0:SPAWN_SIZE]
-    aux_half_decisions: float = 1.5e9  # half-life in plies (~550 iters @ 8192 games/iter; 0.16x at 3000 iters)
+    # Annealed auxiliary shaping rewards (strictly applied to each team's own trajectory)
+    aux_explore_coef: float = 0.0   # Attack-only: newly explored grid fraction
+    aux_kill_coef: float = 0.0      # Acting team only: enemies killed on its turn
+    aux_death_coef: float = 0.0     # Dying team only: penalty per friendly unit killed on opponent's reply
+    aux_miss_coef: float = 0.0      # Acting team only: penalty per missed shot
+    aux_spawn_coef: float = 0.0     # Attack-only: fraction of living Attackers outside spawn
+    aux_def_spot_coef: float = 0.0  # Defense-only: fraction of living Attackers tracked on def_enemy_heat
+    aux_half_decisions: float = 1.5e9
 
     # Loop & checkpointing
     iters: int = 10000
-    games_per_iter: int = 0       # if > 0, each outer iter runs inner chunks until >= this many games finish (e.g. 16384)
+    games_per_iter: int = 0
     log_every: int = 1
     save_every: int = 50
     resume: str = ""
@@ -136,30 +140,37 @@ class AdamState(NamedTuple):
 
 
 class TrainState(NamedTuple):
-    params: dict
-    ema_params: dict
-    opt_state: AdamState
+    params: dict        # {"atk": ..., "def": ...}
+    ema_params: dict    # {"atk": ..., "def": ...}
+    opt_state: dict     # {"atk": AdamState, "def": AdamState}
     env_states: EnvState
     rng_key: jax.Array
     it: jax.Array
 
 
 class RolloutBatch(NamedTuple):
-    obs: CompactObs            # (T, B, ...)
-    actions: jax.Array         # (T, B, N_AGENTS) int32
-    ref_play_logits: jax.Array # (T, B, 4, 9) float16 (cached pi_data play logits)
-    val_prob: jax.Array        # (T, B) float32
-    active_team: jax.Array     # (T, B) int8
-    phase: jax.Array           # (T, B) int8
-    done: jax.Array            # (T, B) bool
-    winner: jax.Array          # (T, B) int8
-    has_decision: jax.Array    # (T, B) bool
-    final_play_turn: jax.Array # (T, B) int16
-    sealed_forfeit: jax.Array  # (T, B) bool
-    atk_exp_delta: jax.Array   # (T, B) float32 fraction of grid newly explored by Attack
-    kill_delta: jax.Array      # (T, B) float32 enemies killed by active team on this play turn
-    miss_delta: jax.Array      # (T, B) float32 missed shots by active team on this play turn
-    atk_out_frac: jax.Array    # (T, B) float32 fraction of living Attackers outside spawn on Attack play turn
+    atk_obs: AtkObs              # (T, B, ...)
+    def_obs: DefObs              # (T, B, ...)
+    actions: jax.Array           # (T, B, N_AGENTS) int32
+    ref_play_atk: jax.Array      # (T, B, 4, N_ACTIONS) float16
+    ref_play_def: jax.Array      # (T, B, 4, N_ACTIONS) float16
+    val_prob_atk: jax.Array      # (T, B) float32
+    val_prob_def: jax.Array      # (T, B) float32
+    active_team: jax.Array       # (T, B) int8
+    phase: jax.Array             # (T, B) int8
+    done: jax.Array              # (T, B) bool
+    winner: jax.Array            # (T, B) int8
+    has_dec_atk: jax.Array       # (T, B) bool
+    has_dec_def: jax.Array       # (T, B) bool
+    final_play_turn: jax.Array   # (T, B) int16
+    sealed_forfeit: jax.Array    # (T, B) bool
+    atk_exp_delta: jax.Array     # (T, B) float32
+    atk_kill_delta: jax.Array    # (T, B) float32
+    def_kill_delta: jax.Array    # (T, B) float32
+    atk_miss_delta: jax.Array    # (T, B) float32
+    def_miss_delta: jax.Array    # (T, B) float32
+    atk_out_frac: jax.Array      # (T, B) float32
+    def_spot_frac: jax.Array     # (T, B) float32
 
 
 def resolve_net_config(cfg: TrainConfig) -> NetConfig:
@@ -176,12 +187,20 @@ def power_schedule(coef: float, step: jax.Array, decay: float, ceil: float, floo
     return jnp.clip(val, floor, ceil)
 
 
-def init_adam(params: dict) -> AdamState:
+def _init_single_adam(team_params: dict) -> AdamState:
     return AdamState(
-        m=jax.tree.map(jnp.zeros_like, params),
-        v=jax.tree.map(jnp.zeros_like, params),
+        m=jax.tree.map(jnp.zeros_like, team_params),
+        v=jax.tree.map(jnp.zeros_like, team_params),
         step=jnp.int32(0),
     )
+
+
+def init_adam(params: dict) -> dict:
+    """Initialize independent AdamW states for Attack and Defense networks."""
+    return {
+        "atk": _init_single_adam(params["atk"]),
+        "def": _init_single_adam(params["def"]),
+    }
 
 
 def adamw_step(
@@ -219,96 +238,96 @@ def adamw_step(
     return new_params, AdamState(m=m, v=v, step=step), grad_norm
 
 
-def compute_gae_and_returns(
-    traj: RolloutBatch,
+def compute_team_gae_and_returns(
+    val_prob: jax.Array,
     last_val_prob: jax.Array,
-    last_team: jax.Array,
+    is_mine_seq: jax.Array,
+    done_seq: jax.Array,
+    term_p_seq: jax.Array,
+    own_aux_r_seq: jax.Array,
+    opp_aux_r_seq: jax.Array,
     td_lambda: float,
     gae_lambda: float,
-    max_turns: int = DEFAULT_MAX_TURNS,
-    timer_bonus: float = 0.0,
-    aux_explore_weight: jax.Array = jnp.float32(0.0),
-    aux_kill_weight: jax.Array = jnp.float32(0.0),
-    aux_miss_weight: jax.Array = jnp.float32(0.0),
-    aux_spawn_weight: jax.Array = jnp.float32(0.0),
 ):
-    """Alternating-team TD(td_lambda) win-prob targets and GAE(gae_lambda) advantages.
+    """Strictly same-team TD(td_lambda) win-prob targets and GAE(gae_lambda) advantages.
 
-    Handles both same-team consecutive turns (PHASE_WALLS, PHASE_SPAWN_DEF) and
-    alternating-team turns (PHASE_PLAY, phase transitions) via exact zero-sum sign flip.
-    Supports optional non-discrete survival/speed terminal score (timer_bonus in [0, 0.5))
-    and annealed dense shaping (explore, kill, missed-shot penalty, leave-spawn) on advantages.
+    Skips opponent turns cleanly without cross-team value bootstrapping or sign flips:
+    - Each decision of `target_team` bootstraps directly from `target_team`'s OWN next
+      value estimate `V_team(t_next_mine)`, OR from `term_p` if either team terminated
+      the episode before `target_team` acted again.
+    - `opp_aux_r_seq` (e.g. death penalty when an opponent kills our unit on their reply)
+      is accumulated across intervening opponent turns and attributed directly to
+      `target_team`'s preceding decision.
+    - At chunk end, bootstraps from `last_val_prob = V_team(obs_team(final_st))`.
     """
     b = last_val_prob.shape[0]
-    inv_max_t = 1.0 / float(max(1, max_turns))
-    inv_atk_turns = 2.0 * inv_max_t  # Attack gets max_turns/2 play turns per episode
     init_carry = (
         last_val_prob,
-        last_team,
+        jnp.zeros((b,), dtype=jnp.bool_),
+        jnp.zeros((b,), dtype=jnp.float32),
         jnp.zeros((b,), dtype=jnp.float32),
         jnp.zeros((b,), dtype=jnp.float32),
     )
 
     def body(carry, step_data):
-        next_vp, next_team, acc_p, acc_adv = carry
-        val_p, team, done, winner, final_pt, forfeit, exp_delta, k_delta, m_delta, out_f = step_data
+        next_target_p, next_is_term, acc_p, acc_adv, pending_aux = carry
+        val_p, is_mine, done, term_p, own_aux_r, opp_aux_r = step_data
 
-        same_team = next_team == team
-        sign = jnp.where(same_team, 1.0, -1.0)
-        boot_p = jnp.where(same_team, next_vp, 1.0 - next_vp)
+        # If step t ended the episode (by either team), any decision at or before t sees term_p
+        eff_next_p = jnp.where(done, term_p, next_target_p)
+        eff_cont = jnp.where(done | next_is_term, 0.0, 1.0)
+        eff_acc_p = jnp.where(done, 0.0, acc_p)
+        eff_acc_adv = jnp.where(done, 0.0, acc_adv)
+        eff_pending = jnp.where(done, 0.0, pending_aux)
 
-        # Zero-sum terminal score in [0, 1]:
-        # - Defense win (timeout or atk elim): Def=1.0, Atk=0.0
-        # - Wall forfeit: Atk=1.0, Def=0.0
-        # - VIP kill at play_turn: Atk = (1 - bonus) + bonus*(1 - t/T), Def = bonus*(t/T)
-        if timer_bonus > 0.0:
-            surv_frac = jnp.clip(final_pt.astype(jnp.float32) * inv_max_t, 0.0, 1.0)
-            is_vip_kill = (winner == WINNER_ATTACK) & (~forfeit)
-            atk_term = jnp.where(
-                is_vip_kill,
-                1.0 - timer_bonus * surv_frac,
-                (winner == WINNER_ATTACK).astype(jnp.float32),
-            )
-            term_p = jnp.where(team == TEAM_ATTACK, atk_term, 1.0 - atk_term)
-        else:
-            term_p = (winner == team).astype(jnp.float32)
-        target_next_p = jnp.where(done, term_p, boot_p)
+        delta_p = eff_next_p - val_p
+        new_acc_p_mine = delta_p + td_lambda * eff_cont * eff_acc_p
+        ret_p = jnp.clip(val_p + new_acc_p_mine, 0.0, 1.0)
 
-        delta_p = target_next_p - val_p
-        cont = (~done).astype(jnp.float32) * sign
-        new_acc_p = delta_p + td_lambda * cont * acc_p
-        ret_p = jnp.clip(val_p + new_acc_p, 0.0, 1.0)
+        delta_v = 2.0 * delta_p + own_aux_r + eff_pending
+        new_acc_adv_mine = delta_v + gae_lambda * eff_cont * eff_acc_adv
 
-        # V = 2*p - 1 in [-1, 1], so delta_v = 2*delta_p (matches Ataraxos 0.01 filter scale)
-        # aux_spawn_weight * out_f * inv_atk_turns sums to at most aux_spawn_weight over a full game
-        delta_v = (
-            2.0 * delta_p
-            + aux_explore_weight * exp_delta
-            + aux_kill_weight * k_delta
-            - aux_miss_weight * m_delta
-            + aux_spawn_weight * out_f * inv_atk_turns
+        new_carry = (
+            jnp.where(is_mine, val_p, eff_next_p),
+            jnp.where(is_mine, jnp.bool_(False), done | next_is_term),
+            jnp.where(is_mine, new_acc_p_mine, eff_acc_p),
+            jnp.where(is_mine, new_acc_adv_mine, eff_acc_adv),
+            jnp.where(is_mine, 0.0, eff_pending + opp_aux_r),
         )
-        new_acc_adv = delta_v + gae_lambda * cont * acc_adv
-        return (val_p, team, new_acc_p, new_acc_adv), (ret_p, new_acc_adv)
+        return new_carry, (
+            jnp.where(is_mine, ret_p, 0.0),
+            jnp.where(is_mine, new_acc_adv_mine, 0.0),
+        )
 
     _, (ret_p, adv) = jax.lax.scan(
         body,
         init_carry,
-        (
-            traj.val_prob,
-            traj.active_team,
-            traj.done,
-            traj.winner,
-            traj.final_play_turn,
-            traj.sealed_forfeit,
-            traj.atk_exp_delta,
-            traj.kill_delta,
-            traj.miss_delta,
-            traj.atk_out_frac,
-        ),
+        (val_prob, is_mine_seq, done_seq, term_p_seq, own_aux_r_seq, opp_aux_r_seq),
         reverse=True,
     )
     return ret_p, adv
+
+
+def _terminal_scores(
+    winner: jax.Array,
+    final_play_turn: jax.Array,
+    sealed_forfeit: jax.Array,
+    max_turns: int,
+    timer_bonus: float,
+):
+    """Return (atk_term_p, def_term_p) in [0, 1] with atk_term_p + def_term_p == 1."""
+    if timer_bonus > 0.0:
+        inv_max_t = 1.0 / float(max(1, max_turns))
+        surv_frac = jnp.clip(final_play_turn.astype(jnp.float32) * inv_max_t, 0.0, 1.0)
+        is_vip_kill = (winner == WINNER_ATTACK) & (~sealed_forfeit)
+        atk_term = jnp.where(
+            is_vip_kill,
+            1.0 - timer_bonus * surv_frac,
+            (winner == WINNER_ATTACK).astype(jnp.float32),
+        )
+    else:
+        atk_term = (winner == WINNER_ATTACK).astype(jnp.float32)
+    return atk_term, 1.0 - atk_term
 
 
 def make_train_fns(cfg: TrainConfig, net_cfg: NetConfig):
@@ -317,175 +336,234 @@ def make_train_fns(cfg: TrainConfig, net_cfg: NetConfig):
     T = cfg.rollout_steps
     N = B * T
     raw_k = max(cfg.minibatch, int(round(N * (1.0 - cfg.adv_filt_rate))))
-    K = max(cfg.minibatch, (raw_k // cfg.minibatch) * cfg.minibatch)
-    K = min(K, (N // cfg.minibatch) * cfg.minibatch)
-    num_mb = K // cfg.minibatch
-    if num_mb < 1:
+    # Split total kept budget evenly between Attack and Defense learners
+    k_team = max(cfg.minibatch, ((raw_k // 2) // cfg.minibatch) * cfg.minibatch)
+    k_team = min(k_team, (N // cfg.minibatch) * cfg.minibatch)
+    num_mb_team = k_team // cfg.minibatch
+    if num_mb_team < 1:
         raise ValueError(f"minibatch ({cfg.minibatch}) must be <= num_envs * rollout_steps ({N})")
+    K_total = 2 * k_team
 
     def rollout_fn(params: dict, env_states: EnvState, key: jax.Array):
+        atk_p = params["atk"]
+        def_p = params["def"]
+
         def step_fn(carry, _):
             st, k = carry
-            k, k_act, k_rst = jax.random.split(k, 3)
-            obs_t = jax.vmap(extract_compact_obs)(st)
-            spat_out, ent_out, val_out = forward_backbone(params, obs_t, net_cfg)
-            play_l, val_logit = readout_play_value(params, ent_out, val_out, net_cfg)
-            act_keys = jax.random.split(k_act, B)
+            k, k_atk, k_def, k_rst = jax.random.split(k, 4)
 
-            has_setup = jnp.any(obs_t.phase != PHASE_PLAY)
+            atk_obs_t = jax.vmap(extract_atk_obs)(st)
+            def_obs_t = jax.vmap(extract_def_obs)(st)
 
-            def _sample_play(args):
-                _, pl, ob, keys = args
-                return jax.vmap(sample_play_only)(pl, ob, keys)
+            is_atk = st.active_team == TEAM_ATTACK
+            is_def = ~is_atk
+            any_atk = jnp.any(is_atk)
+            any_def = jnp.any(is_def)
 
-            def _sample_full(args):
-                sp_o, pl, ob, keys = args
-                wall_r = readout_wall(params, sp_o, net_cfg)
-                spawn_r = readout_spawn(params, sp_o, net_cfg)
-                return jax.vmap(sample_from_logits)(pl, wall_r, spawn_r, ob, keys)
+            def _run_atk_step(args):
+                ob, k_a = args
+                sp, ent, val = forward_atk_backbone(atk_p, ob, net_cfg)
+                pl, vl = readout_play_value(atk_p, ent, val, net_cfg)
+                a_keys = jax.random.split(k_a, B)
+                has_setup = jnp.any(is_atk & (ob.phase == PHASE_PLACE_VIP))
+                acts, hdec = jax.lax.cond(
+                    has_setup,
+                    lambda x: jax.vmap(sample_atk_full)(
+                        x[1], readout_vip_place(atk_p, x[0], net_cfg), x[2], x[3]
+                    ),
+                    lambda x: jax.vmap(sample_atk_play_only)(x[1], x[2], x[3]),
+                    (sp, pl, ob, a_keys),
+                )
+                return pl, vl, acts, hdec
 
-            actions, has_dec = jax.lax.cond(
-                has_setup, _sample_full, _sample_play, (spat_out, play_l, obs_t, act_keys)
+            def _skip_atk_step(_):
+                return (
+                    jnp.zeros((B, N_ATTACKERS, 13), dtype=jnp.float32),
+                    jnp.zeros((B,), dtype=jnp.float32),
+                    jnp.zeros((B, N_AGENTS), dtype=jnp.int32),
+                    jnp.zeros((B,), dtype=jnp.bool_),
+                )
+
+            def _run_def_step(args):
+                ob, k_d = args
+                sp, ent, val = forward_def_backbone(def_p, ob, net_cfg)
+                pl, vl = readout_play_value(def_p, ent, val, net_cfg)
+                d_keys = jax.random.split(k_d, B)
+                has_setup = jnp.any(
+                    is_def & ((ob.phase == PHASE_WALLS) | (ob.phase == PHASE_SPAWN_DEF))
+                )
+                acts, hdec = jax.lax.cond(
+                    has_setup,
+                    lambda x: jax.vmap(sample_def_full)(
+                        x[1],
+                        readout_wall(def_p, x[0], net_cfg),
+                        readout_guard_spawn(def_p, x[0], net_cfg),
+                        x[2],
+                        x[3],
+                    ),
+                    lambda x: jax.vmap(sample_def_play_only)(x[1], x[2], x[3]),
+                    (sp, pl, ob, d_keys),
+                )
+                return pl, vl, acts, hdec
+
+            def _skip_def_step(_):
+                return (
+                    jnp.zeros((B, N_ATTACKERS, 13), dtype=jnp.float32),
+                    jnp.zeros((B,), dtype=jnp.float32),
+                    jnp.zeros((B, N_AGENTS), dtype=jnp.int32),
+                    jnp.zeros((B,), dtype=jnp.bool_),
+                )
+
+            atk_play_l, atk_val_logit, atk_actions, atk_has_dec = jax.lax.cond(
+                any_atk, _run_atk_step, _skip_atk_step, (atk_obs_t, k_atk)
             )
-            # Count shots fired by active team on PHASE_PLAY (excluding VIP, stunned, dead, or on cooldown)
-            active_acts = jnp.where(
-                obs_t.active_team[:, None] == TEAM_ATTACK,
-                actions[:, :N_ATTACKERS],
-                actions[:, N_ATTACKERS:],
+            def_play_l, def_val_logit, def_actions, def_has_dec = jax.lax.cond(
+                any_def, _run_def_step, _skip_def_step, (def_obs_t, k_def)
             )
-            ally_is_vip = (obs_t.active_team[:, None] != TEAM_ATTACK) & (
-                jnp.arange(N_ATTACKERS)[None, :] == (VIP_INDEX - N_ATTACKERS)
+
+            actions = jnp.where(is_atk[:, None], atk_actions, def_actions)
+            has_dec_atk = is_atk & atk_has_dec
+            has_dec_def = is_def & def_has_dec
+
+            # Count shots fired by active team on PHASE_PLAY
+            in_play = st.phase == PHASE_PLAY
+            atk_fired = (
+                (in_play & is_atk)[:, None]
+                & atk_obs_t.ally_alive
+                & (atk_obs_t.ally_stun == 0)
+                & (atk_obs_t.ally_cd == 0)
+                & (actions[:, :N_ATTACKERS] == ACTION_FIRE)
             )
-            did_fire = (
-                (obs_t.phase[:, None] == PHASE_PLAY)
-                & obs_t.ally_alive
-                & (obs_t.ally_stun == 0)
-                & (obs_t.ally_cd == 0)
-                & (~ally_is_vip)
-                & (active_acts == ACTION_FIRE)
+            def_is_vip = jnp.arange(N_ATTACKERS)[None, :] == (VIP_INDEX - N_ATTACKERS)
+            def_fired = (
+                (in_play & is_def)[:, None]
+                & def_obs_t.ally_alive
+                & (def_obs_t.ally_stun == 0)
+                & (def_obs_t.ally_cd == 0)
+                & (~def_is_vip)
+                & (actions[:, N_ATTACKERS:] == ACTION_FIRE)
             )
-            n_shots = jnp.sum(did_fire, axis=-1).astype(jnp.float32)
+            n_shots_atk = jnp.sum(atk_fired, axis=-1).astype(jnp.float32)
+            n_shots_def = jnp.sum(def_fired, axis=-1).astype(jnp.float32)
 
             prev_exp = jnp.sum(st.atk_explored, axis=(-2, -1)).astype(jnp.float32)
             prev_atk_alive = jnp.sum(st.alive[:, :N_ATTACKERS], axis=-1).astype(jnp.float32)
             prev_def_alive = jnp.sum(st.alive[:, N_ATTACKERS:], axis=-1).astype(jnp.float32)
+
             rst_keys = jax.random.split(k_rst, B)
             nxt_st, done, winner, final_pt, forfeit = jax.vmap(
                 auto_reset_step, in_axes=(0, 0, 0, None)
             )(st, actions, rst_keys, cfg.max_turns)
+
             new_exp = jnp.sum(nxt_st.atk_explored, axis=(-2, -1)).astype(jnp.float32)
             new_atk_alive = jnp.sum(nxt_st.alive[:, :N_ATTACKERS], axis=-1).astype(jnp.float32)
             new_def_alive = jnp.sum(nxt_st.alive[:, N_ATTACKERS:], axis=-1).astype(jnp.float32)
-            is_play_live = (~done) & (obs_t.phase == PHASE_PLAY)
-            is_atk_play = is_play_live & (obs_t.active_team == TEAM_ATTACK)
-            exp_delta = jnp.where(
+
+            is_play_live = (~done) & in_play
+            is_atk_play = is_play_live & is_atk
+            is_def_play = is_play_live & is_def
+
+            atk_exp_delta = jnp.where(
                 is_atk_play,
                 jnp.maximum(0.0, new_exp - prev_exp) / float(GRID_SIZE * GRID_SIZE),
                 0.0,
             )
-            kill_delta = jnp.where(
-                is_play_live,
-                jnp.where(
-                    obs_t.active_team == TEAM_ATTACK,
-                    jnp.maximum(0.0, prev_def_alive - new_def_alive),
-                    jnp.maximum(0.0, prev_atk_alive - new_atk_alive),
-                ),
+            atk_kill_delta = jnp.where(
+                is_atk_play, jnp.maximum(0.0, prev_def_alive - new_def_alive), 0.0
+            )
+            def_kill_delta = jnp.where(
+                is_def_play, jnp.maximum(0.0, prev_atk_alive - new_atk_alive), 0.0
+            )
+            atk_term_kill = (done & in_play & is_atk & (winner == WINNER_ATTACK)).astype(jnp.float32)
+            def_term_kill = (done & in_play & is_def & (winner == WINNER_DEFEND)).astype(jnp.float32)
+            atk_miss_delta = jnp.where(
+                in_play & is_atk,
+                jnp.maximum(0.0, n_shots_atk - jnp.maximum(atk_kill_delta, atk_term_kill)),
                 0.0,
             )
-            # If the turn ended the game via combat win by active team, at least 1 enemy died
-            term_kill = (
-                done
-                & (obs_t.phase == PHASE_PLAY)
-                & (winner == obs_t.active_team)
-            ).astype(jnp.float32)
-            miss_delta = jnp.where(
-                obs_t.phase == PHASE_PLAY,
-                jnp.maximum(0.0, n_shots - jnp.maximum(kill_delta, term_kill)),
+            def_miss_delta = jnp.where(
+                in_play & is_def,
+                jnp.maximum(0.0, n_shots_def - jnp.maximum(def_kill_delta, def_term_kill)),
                 0.0,
             )
-            # Fraction of living Attackers outside attacker spawn [0:SPAWN_SIZE, 0:SPAWN_SIZE]
+
             atk_pos_nxt = nxt_st.pos[:, :N_ATTACKERS, :]
             atk_alive_nxt = nxt_st.alive[:, :N_ATTACKERS]
             atk_outside = (atk_pos_nxt[:, :, 0] >= SPAWN_SIZE) | (atk_pos_nxt[:, :, 1] >= SPAWN_SIZE)
             n_atk_out = jnp.sum(atk_alive_nxt & atk_outside, axis=-1).astype(jnp.float32)
             atk_out_frac = jnp.where(
-                is_atk_play,
-                n_atk_out / jnp.maximum(new_atk_alive, 1.0),
-                0.0,
+                is_atk_play, n_atk_out / jnp.maximum(new_atk_alive, 1.0), 0.0
+            )
+            # Fraction of living Attackers accurately tracked on Defense's enemy heatmap (1.0=live sight, decays at 0.85)
+            batch_idx = jnp.arange(B)[:, None]
+            atk_heat_at_pos = nxt_st.def_enemy_heat[
+                batch_idx, atk_pos_nxt[:, :, 0], atk_pos_nxt[:, :, 1]
+            ]
+            def_spot_sum = jnp.sum(atk_alive_nxt.astype(jnp.float32) * atk_heat_at_pos, axis=-1)
+            def_spot_frac = jnp.where(
+                is_def_play, def_spot_sum / jnp.maximum(new_atk_alive, 1.0), 0.0
             )
 
             trans = RolloutBatch(
-                obs=obs_t,
+                atk_obs=atk_obs_t,
+                def_obs=def_obs_t,
                 actions=actions,
-                ref_play_logits=play_l.astype(jnp.float16),
-                val_prob=jax.nn.sigmoid(val_logit),
-                active_team=obs_t.active_team,
-                phase=obs_t.phase,
+                ref_play_atk=atk_play_l.astype(jnp.float16),
+                ref_play_def=def_play_l.astype(jnp.float16),
+                val_prob_atk=jax.nn.sigmoid(atk_val_logit),
+                val_prob_def=jax.nn.sigmoid(def_val_logit),
+                active_team=st.active_team.astype(jnp.int8),
+                phase=st.phase.astype(jnp.int8),
                 done=done,
                 winner=winner.astype(jnp.int8),
-                has_decision=has_dec,
+                has_dec_atk=has_dec_atk,
+                has_dec_def=has_dec_def,
                 final_play_turn=final_pt.astype(jnp.int16),
                 sealed_forfeit=forfeit,
-                atk_exp_delta=exp_delta,
-                kill_delta=kill_delta,
-                miss_delta=miss_delta,
+                atk_exp_delta=atk_exp_delta,
+                atk_kill_delta=atk_kill_delta,
+                def_kill_delta=def_kill_delta,
+                atk_miss_delta=atk_miss_delta,
+                def_miss_delta=def_miss_delta,
                 atk_out_frac=atk_out_frac,
+                def_spot_frac=def_spot_frac,
             )
             return (nxt_st, k), trans
 
         (final_st, key_out), traj = jax.lax.scan(step_fn, (env_states, key), None, length=T)
-        last_obs = jax.vmap(extract_compact_obs)(final_st)
-        _, _, last_val_out = forward_backbone(params, last_obs, net_cfg)
-        last_val_logit = readout_value(params, last_val_out, net_cfg)
-        last_val_prob = jax.nn.sigmoid(last_val_logit)
-        return final_st, traj, last_val_prob, last_obs.active_team, key_out
 
-    def learn_fn(
-        params: dict,
-        ema_params: dict,
-        opt_state: AdamState,
-        traj: RolloutBatch,
-        last_val_prob: jax.Array,
-        last_team: jax.Array,
-        sched_step: jax.Array,
+        # Separate information-hygienic bootstrap values for each team at chunk end
+        last_atk_obs = jax.vmap(extract_atk_obs)(final_st)
+        _, _, last_atk_v = forward_atk_backbone(atk_p, last_atk_obs, net_cfg)
+        last_vp_atk = jax.nn.sigmoid(readout_value(atk_p, last_atk_v, net_cfg))
+
+        last_def_obs = jax.vmap(extract_def_obs)(final_st)
+        _, _, last_def_v = forward_def_backbone(def_p, last_def_obs, net_cfg)
+        last_vp_def = jax.nn.sigmoid(readout_value(def_p, last_def_v, net_cfg))
+
+        return final_st, traj, last_vp_atk, last_vp_def, key_out
+
+    def _filter_and_pack(
+        obs_tree,
+        actions: jax.Array,
+        ref_play: jax.Array,
+        ret_p: jax.Array,
+        adv: jax.Array,
+        phase: jax.Array,
+        has_dec: jax.Array,
         key: jax.Array,
-        aux_explore_weight: jax.Array = jnp.float32(0.0),
-        aux_kill_weight: jax.Array = jnp.float32(0.0),
-        aux_miss_weight: jax.Array = jnp.float32(0.0),
-        aux_spawn_weight: jax.Array = jnp.float32(0.0),
+        max_setup_keep: int,
     ):
-        params_data = params  # frozen snapshot of data-collection policy
-        ret_p, adv = compute_gae_and_returns(
-            traj,
-            last_val_prob,
-            last_team,
-            cfg.td_lambda,
-            cfg.gae_lambda,
-            cfg.max_turns,
-            cfg.timer_bonus,
-            aux_explore_weight,
-            aux_kill_weight,
-            aux_miss_weight,
-            aux_spawn_weight,
-        )
-
-        # Explained variance of value head before update
+        """Top-k advantage filter + phase-grouped minibatch packing for one team."""
         ret_flat = ret_p.reshape(N)
-        vp_flat = traj.val_prob.reshape(N)
-        var_ret = jnp.var(ret_flat)
-        value_ev = jnp.where(var_ret > 1e-8, 1.0 - jnp.var(ret_flat - vp_flat) / var_ret, 0.0)
-
-        # Static-shape top-k advantage filtering (Ataraxos).
-        # Per-phase filtering reserves 1 dedicated minibatch for setup phases (PLACE_VIP/WALLS/SPAWN)
-        # so dense PHASE_PLAY advantages cannot starve wall_head / spawn_head of gradient updates.
         adv_flat = adv.reshape(N)
-        has_dec_flat = traj.has_decision.reshape(N)
-        phase_flat = traj.phase.reshape(N)
+        has_dec_flat = has_dec.reshape(N)
+        phase_flat = phase.reshape(N)
         abs_adv = jnp.abs(adv_flat)
 
-        if cfg.per_phase_filter and num_mb >= 2:
-            k_setup = cfg.minibatch
-            k_play = K - k_setup
+        if cfg.per_phase_filter and num_mb_team >= 2 and max_setup_keep > 0:
+            k_setup = min(max_setup_keep, k_team - cfg.minibatch)
+            k_play = k_team - k_setup
             is_play_f = phase_flat == PHASE_PLAY
             play_score = jnp.where(has_dec_flat & is_play_f, abs_adv, -1.0)
             setup_score = jnp.where(has_dec_flat & (~is_play_f), abs_adv, -1.0)
@@ -494,28 +572,23 @@ def make_train_fns(cfg: TrainConfig, net_cfg: NetConfig):
             top_idx = jnp.concatenate([play_idx, setup_idx], axis=0)
             adv_threshold = jnp.maximum(jnp.min(play_vals), cfg.adv_filt_thresh)
             play_keep = (play_vals >= cfg.adv_filt_thresh) & has_dec_flat[play_idx] & is_play_f[play_idx]
-            # Keep setup transitions whenever valid (even small |adv| far from game end)
             setup_keep = (setup_vals >= 0.0) & has_dec_flat[setup_idx] & (~is_play_f[setup_idx])
             keep_mask = jnp.concatenate([play_keep, setup_keep], axis=0).astype(jnp.float32)
         else:
             score = jnp.where(has_dec_flat, abs_adv, -1.0)
-            top_vals, top_idx = jax.lax.top_k(score, K)
+            top_vals, top_idx = jax.lax.top_k(score, k_team)
             adv_threshold = jnp.maximum(jnp.min(top_vals), cfg.adv_filt_thresh)
             keep_mask = ((top_vals >= cfg.adv_filt_thresh) & has_dec_flat[top_idx]).astype(jnp.float32)
 
-        # Gather ONLY the K kept transitions -> 4x less learner compute
-        kept_obs = jax.tree.map(lambda a: a.reshape((N,) + a.shape[2:])[top_idx], traj.obs)
-        kept_actions = traj.actions.reshape(N, N_AGENTS)[top_idx]
-        kept_ref_play = traj.ref_play_logits.reshape((N,) + traj.ref_play_logits.shape[2:])[top_idx]
+        kept_obs = jax.tree.map(lambda a: a.reshape((N,) + a.shape[2:])[top_idx], obs_tree)
+        kept_actions = actions.reshape(N, N_AGENTS)[top_idx]
+        kept_ref_play = ref_play.reshape((N,) + ref_play.shape[2:])[top_idx]
         kept_ret_p = ret_flat[top_idx]
         kept_adv = adv_flat[top_idx]
-        kept_phase = traj.phase.reshape(N)[top_idx]
+        kept_phase = phase_flat[top_idx]
 
-        # Shuffle within each phase bucket (PLAY -> WALLS -> SPAWN), then shuffle minibatch order.
-        # This lets ~75-85% of minibatches run the PLAY-only fast path (no wall/spawn heads,
-        # no Plackett-Luce / 3600-way softmax, no params_data forward pass).
-        k_shuf, k_mb, key_out = jax.random.split(key, 3)
-        perm0 = jax.random.permutation(k_shuf, K)
+        k_shuf, k_mb = jax.random.split(key, 2)
+        perm0 = jax.random.permutation(k_shuf, k_team)
         shuf_phase = kept_phase[perm0]
         phase_bucket = jnp.where(
             shuf_phase == PHASE_PLAY,
@@ -523,20 +596,190 @@ def make_train_fns(cfg: TrainConfig, net_cfg: NetConfig):
             jnp.where(shuf_phase == PHASE_WALLS, jnp.int8(1), jnp.int8(2)),
         )
         perm = perm0[jnp.argsort(phase_bucket, stable=True)]
-        mb_perm = jax.random.permutation(k_mb, num_mb)
+        mb_perm = jax.random.permutation(k_mb, num_mb_team)
 
         def _pack_mb(arr):
-            return arr[perm].reshape((num_mb, cfg.minibatch) + arr.shape[1:])[mb_perm]
+            return arr[perm].reshape((num_mb_team, cfg.minibatch) + arr.shape[1:])[mb_perm]
 
-        mb_obs = jax.tree.map(_pack_mb, kept_obs)
-        mb_actions = _pack_mb(kept_actions)
-        mb_ref_play = _pack_mb(kept_ref_play)
-        mb_ret_p = _pack_mb(kept_ret_p)
-        mb_adv = _pack_mb(kept_adv)
-        mb_mask = _pack_mb(keep_mask)
-        mb_phase = _pack_mb(kept_phase)
+        return (
+            jax.tree.map(_pack_mb, kept_obs),
+            _pack_mb(kept_actions),
+            _pack_mb(kept_ref_play),
+            _pack_mb(kept_ret_p),
+            _pack_mb(kept_adv),
+            _pack_mb(keep_mask),
+            _pack_mb(kept_phase),
+            adv_threshold,
+            jnp.sum(keep_mask),
+        )
 
-        # Schedules
+    def _masked_ev(ret_p: jax.Array, val_p: jax.Array, mask_b: jax.Array) -> jax.Array:
+        m = mask_b.reshape(N).astype(jnp.float32)
+        r = ret_p.reshape(N)
+        v = val_p.reshape(N)
+        denom = jnp.maximum(jnp.sum(m), 1.0)
+        r_mean = jnp.sum(m * r) / denom
+        var_r = jnp.sum(m * (r - r_mean) ** 2) / denom
+        err = r - v
+        err_mean = jnp.sum(m * err) / denom
+        var_err = jnp.sum(m * (err - err_mean) ** 2) / denom
+        return jnp.where(var_r > 1e-8, 1.0 - var_err / var_r, 0.0)
+
+    def _make_finalize_loss(r_p, adv_b, m_b, ph_b, temperature):
+        def _finalize(val_logit, logp, old_lp, kl_d, kl_m, ent):
+            ratio = jnp.exp(jnp.clip(logp - old_lp, -20.0, 20.0))
+            clipped = jnp.clip(ratio, 1.0 - cfg.clip_range, 1.0 + cfg.clip_range)
+            pol_loss_i = -jnp.minimum(adv_b * ratio, adv_b * clipped)
+            val_loss_i = jax.nn.softplus(val_logit) - r_p * val_logit
+
+            denom = jnp.maximum(jnp.sum(m_b), 1.0)
+            pol_loss = jnp.sum(m_b * pol_loss_i) / denom
+            val_loss = jnp.sum(m_b * val_loss_i) / denom
+            kl_data_m = jnp.sum(m_b * kl_d) / denom
+            kl_mag_m = jnp.sum(m_b * kl_m) / denom
+            ent_m = jnp.sum(m_b * ent) / denom
+
+            total = (
+                cfg.policy_coef * pol_loss
+                + cfg.vf_coef * val_loss
+                + cfg.kl_coef * kl_data_m
+                + temperature * kl_mag_m
+            )
+            clip_frac = jnp.sum(
+                m_b * (jnp.abs(ratio - 1.0) > cfg.clip_range).astype(jnp.float32)
+            ) / denom
+            aux = {
+                "loss": total,
+                "policy_loss": pol_loss,
+                "value_loss": val_loss,
+                "kl_data": kl_data_m,
+                "kl_magnet": kl_mag_m,
+                "entropy": ent_m,
+                "clip_frac": clip_frac,
+                "ratio_mean": jnp.sum(m_b * ratio) / denom,
+                "ratio_max": jnp.max(jnp.where(m_b > 0.5, ratio, 0.0)),
+            }
+            return total, aux
+
+        return _finalize
+
+    def learn_fn(
+        params: dict,
+        ema_params: dict,
+        opt_state: dict,
+        traj: RolloutBatch,
+        last_vp_atk: jax.Array,
+        last_vp_def: jax.Array,
+        sched_step: jax.Array,
+        key: jax.Array,
+        aux_explore_weight: jax.Array = jnp.float32(0.0),
+        aux_kill_weight: jax.Array = jnp.float32(0.0),
+        aux_death_weight: jax.Array = jnp.float32(0.0),
+        aux_miss_weight: jax.Array = jnp.float32(0.0),
+        aux_spawn_weight: jax.Array = jnp.float32(0.0),
+        aux_def_spot_weight: jax.Array = jnp.float32(0.0),
+    ):
+        atk_term_p, def_term_p = _terminal_scores(
+            traj.winner, traj.final_play_turn, traj.sealed_forfeit, cfg.max_turns, cfg.timer_bonus
+        )
+
+        # Strictly team-local auxiliary rewards (zero cross-team bleed)
+        inv_team_turns = 2.0 / float(max(1, cfg.max_turns))
+        atk_own_aux_r = (
+            aux_explore_weight * traj.atk_exp_delta
+            + aux_kill_weight * traj.atk_kill_delta
+            - aux_miss_weight * traj.atk_miss_delta
+            + aux_spawn_weight * traj.atk_out_frac * inv_team_turns
+        )
+        atk_opp_aux_r = -aux_death_weight * traj.def_kill_delta
+
+        def_own_aux_r = (
+            aux_kill_weight * traj.def_kill_delta
+            - aux_miss_weight * traj.def_miss_delta
+            + aux_def_spot_weight * traj.def_spot_frac * inv_team_turns
+        )
+        def_opp_aux_r = -aux_death_weight * traj.atk_kill_delta
+
+        is_atk_seq = traj.active_team == TEAM_ATTACK
+        is_def_seq = traj.active_team == TEAM_DEFEND
+
+        # Strictly same-team GAE & TD(lambda) returns
+        ret_p_atk, adv_atk = compute_team_gae_and_returns(
+            traj.val_prob_atk,
+            last_vp_atk,
+            is_atk_seq,
+            traj.done,
+            atk_term_p,
+            atk_own_aux_r,
+            atk_opp_aux_r,
+            cfg.td_lambda,
+            cfg.gae_lambda,
+        )
+        ret_p_def, adv_def = compute_team_gae_and_returns(
+            traj.val_prob_def,
+            last_vp_def,
+            is_def_seq,
+            traj.done,
+            def_term_p,
+            def_own_aux_r,
+            def_opp_aux_r,
+            cfg.td_lambda,
+            cfg.gae_lambda,
+        )
+
+        ev_atk = _masked_ev(ret_p_atk, traj.val_prob_atk, traj.has_dec_atk)
+        ev_def = _masked_ev(ret_p_def, traj.val_prob_def, traj.has_dec_def)
+
+        k_atk_p, k_def_p, key_out = jax.random.split(key, 3)
+
+        # Attack only has 1 setup turn per game (PHASE_PLACE_VIP), so reserve at most minibatch//4
+        # (avoiding 80%+ padded zeros), while Defense has 48 setup turns/game (full minibatch).
+        atk_setup_cap = max(1, cfg.minibatch // 4)
+        def_setup_cap = cfg.minibatch
+
+        (
+            mb_atk_obs,
+            mb_atk_act,
+            mb_atk_ref,
+            mb_atk_ret,
+            mb_atk_adv,
+            mb_atk_mask,
+            mb_atk_ph,
+            adv_thresh_atk,
+            kept_atk,
+        ) = _filter_and_pack(
+            traj.atk_obs,
+            traj.actions,
+            traj.ref_play_atk,
+            ret_p_atk,
+            adv_atk,
+            traj.phase,
+            traj.has_dec_atk,
+            k_atk_p,
+            atk_setup_cap,
+        )
+        (
+            mb_def_obs,
+            mb_def_act,
+            mb_def_ref,
+            mb_def_ret,
+            mb_def_adv,
+            mb_def_mask,
+            mb_def_ph,
+            adv_thresh_def,
+            kept_def,
+        ) = _filter_and_pack(
+            traj.def_obs,
+            traj.actions,
+            traj.ref_play_def,
+            ret_p_def,
+            adv_def,
+            traj.phase,
+            traj.has_dec_def,
+            k_def_p,
+            def_setup_cap,
+        )
+
         lr = power_schedule(cfg.lr_coef, sched_step, cfg.lr_decay, cfg.lr_ceil, cfg.lr_floor)
         temperature = power_schedule(
             cfg.temperature_coef,
@@ -546,82 +789,91 @@ def make_train_fns(cfg: TrainConfig, net_cfg: NetConfig):
             cfg.temperature_floor,
         )
 
-        def mb_step(carry, batch):
+        # --- 1. Independent Attack learner ---
+        atk_data_p = params["atk"]
+
+        def atk_mb_step(carry, batch):
             p, opt = carry
             o, a, ref_pl_f16, r_p, adv_b, m_b, ph_b = batch
             ref_play_cached = ref_pl_f16.astype(jnp.float32)
+            finalize = _make_finalize_loss(r_p, adv_b, m_b, ph_b, temperature)
 
-            def _finalize_loss(val_logit, logp, old_lp, kl_d, kl_m, ent):
-                ratio = jnp.exp(jnp.clip(logp - old_lp, -20.0, 20.0))
-                clipped = jnp.clip(ratio, 1.0 - cfg.clip_range, 1.0 + cfg.clip_range)
-                pol_loss_i = -jnp.minimum(adv_b * ratio, adv_b * clipped)
-                val_loss_i = jax.nn.softplus(val_logit) - r_p * val_logit
-
-                denom = jnp.maximum(jnp.sum(m_b), 1.0)
-                pol_loss = jnp.sum(m_b * pol_loss_i) / denom
-                val_loss = jnp.sum(m_b * val_loss_i) / denom
-                kl_data_m = jnp.sum(m_b * kl_d) / denom
-                kl_mag_m = jnp.sum(m_b * kl_m) / denom
-                ent_m = jnp.sum(m_b * ent) / denom
-
-                total = (
-                    cfg.policy_coef * pol_loss
-                    + cfg.vf_coef * val_loss
-                    + cfg.kl_coef * kl_data_m
-                    + temperature * kl_mag_m
-                )
-
-                m_play = m_b * (ph_b == PHASE_PLAY).astype(jnp.float32)
-                m_wall = m_b * (ph_b == PHASE_WALLS).astype(jnp.float32)
-                m_spwn = m_b * ((ph_b == PHASE_PLACE_VIP) | (ph_b == PHASE_SPAWN_DEF)).astype(jnp.float32)
-                clip_frac = jnp.sum(
-                    m_b * (jnp.abs(ratio - 1.0) > cfg.clip_range).astype(jnp.float32)
-                ) / denom
-
-                aux = {
-                    "loss": total,
-                    "policy_loss": pol_loss,
-                    "value_loss": val_loss,
-                    "kl_data": kl_data_m,
-                    "kl_magnet": kl_mag_m,
-                    "entropy": ent_m,
-                    "ent_play": jnp.sum(m_play * ent) / jnp.maximum(jnp.sum(m_play), 1.0),
-                    "ent_walls": jnp.sum(m_wall * ent) / jnp.maximum(jnp.sum(m_wall), 1.0),
-                    "ent_spawn": jnp.sum(m_spwn * ent) / jnp.maximum(jnp.sum(m_spwn), 1.0),
-                    "clip_frac": clip_frac,
-                    "ratio_mean": jnp.sum(m_b * ratio) / denom,
-                    "ratio_max": jnp.max(jnp.where(m_b > 0.5, ratio, 0.0)),
-                }
-                return total, aux
-
-            def _grad_play_only(cur_params):
-                def loss_fn(cur_p):
-                    _, ent_out, val_out = forward_backbone(cur_p, o, net_cfg)
-                    play_l, val_logit = readout_play_value(cur_p, ent_out, val_out, net_cfg)
+            def _grad_play_only(cur_p):
+                def loss_fn(cp):
+                    _, ent_out, val_out = forward_atk_backbone(cp, o, net_cfg)
+                    play_l, val_logit = readout_play_value(cp, ent_out, val_out, net_cfg)
                     logp, old_lp, kl_d, kl_m, ent = jax.vmap(
-                        eval_play_single, in_axes=(0, 0, 0, 0, None)
+                        eval_atk_play_single, in_axes=(0, 0, 0, 0, None)
                     )(play_l, ref_play_cached, o, a, cfg.magnet)
-                    return _finalize_loss(val_logit, logp, old_lp, kl_d, kl_m, ent)
+                    return finalize(val_logit, logp, old_lp, kl_d, kl_m, ent)
 
-                return jax.value_and_grad(loss_fn, has_aux=True)(cur_params)
+                return jax.value_and_grad(loss_fn, has_aux=True)(cur_p)
 
-            def _grad_setup(cur_params):
-                ref_spat, _, _ = jax.lax.stop_gradient(forward_backbone(params_data, o, net_cfg))
-                ref_wall = jax.lax.stop_gradient(readout_wall(params_data, ref_spat, net_cfg))
-                ref_spawn = jax.lax.stop_gradient(readout_spawn(params_data, ref_spat, net_cfg))
+            def _grad_setup(cur_p):
+                ref_spat, _, _ = jax.lax.stop_gradient(forward_atk_backbone(atk_data_p, o, net_cfg))
+                ref_vip = jax.lax.stop_gradient(readout_vip_place(atk_data_p, ref_spat, net_cfg))
 
-                def loss_fn(cur_p):
-                    spat_out, ent_out, val_out = forward_backbone(cur_p, o, net_cfg)
-                    play_l, val_logit = readout_play_value(cur_p, ent_out, val_out, net_cfg)
-                    wall_r = readout_wall(cur_p, spat_out, net_cfg)
-                    spawn_r = readout_spawn(cur_p, spat_out, net_cfg)
+                def loss_fn(cp):
+                    spat_out, ent_out, val_out = forward_atk_backbone(cp, o, net_cfg)
+                    play_l, val_logit = readout_play_value(cp, ent_out, val_out, net_cfg)
+                    vip_r = readout_vip_place(cp, spat_out, net_cfg)
                     logp, old_lp, kl_d, kl_m, ent = jax.vmap(
-                        eval_action_single,
-                        in_axes=(0, 0, 0, 0, 0, 0, 0, 0, None),
-                    )(play_l, wall_r, spawn_r, ref_play_cached, ref_wall, ref_spawn, o, a, cfg.magnet)
-                    return _finalize_loss(val_logit, logp, old_lp, kl_d, kl_m, ent)
+                        eval_atk_action_single, in_axes=(0, 0, 0, 0, 0, 0, None)
+                    )(play_l, vip_r, ref_play_cached, ref_vip, o, a, cfg.magnet)
+                    return finalize(val_logit, logp, old_lp, kl_d, kl_m, ent)
 
-                return jax.value_and_grad(loss_fn, has_aux=True)(cur_params)
+                return jax.value_and_grad(loss_fn, has_aux=True)(cur_p)
+
+            has_setup = jnp.any(ph_b == PHASE_PLACE_VIP)
+            (_, aux), grads = jax.lax.cond(has_setup, _grad_setup, _grad_play_only, p)
+            new_p, new_opt, g_norm = adamw_step(
+                p, grads, opt, lr, cfg.max_grad_norm, cfg.weight_decay
+            )
+            aux["grad_norm"] = g_norm
+            return (new_p, new_opt), aux
+
+        (new_atk_p, new_atk_opt), atk_mb_m = jax.lax.scan(
+            atk_mb_step,
+            (params["atk"], opt_state["atk"]),
+            (mb_atk_obs, mb_atk_act, mb_atk_ref, mb_atk_ret, mb_atk_adv, mb_atk_mask, mb_atk_ph),
+        )
+
+        # --- 2. Independent Defense learner ---
+        def_data_p = params["def"]
+
+        def def_mb_step(carry, batch):
+            p, opt = carry
+            o, a, ref_pl_f16, r_p, adv_b, m_b, ph_b = batch
+            ref_play_cached = ref_pl_f16.astype(jnp.float32)
+            finalize = _make_finalize_loss(r_p, adv_b, m_b, ph_b, temperature)
+
+            def _grad_play_only(cur_p):
+                def loss_fn(cp):
+                    _, ent_out, val_out = forward_def_backbone(cp, o, net_cfg)
+                    play_l, val_logit = readout_play_value(cp, ent_out, val_out, net_cfg)
+                    logp, old_lp, kl_d, kl_m, ent = jax.vmap(
+                        eval_def_play_single, in_axes=(0, 0, 0, 0, None)
+                    )(play_l, ref_play_cached, o, a, cfg.magnet)
+                    return finalize(val_logit, logp, old_lp, kl_d, kl_m, ent)
+
+                return jax.value_and_grad(loss_fn, has_aux=True)(cur_p)
+
+            def _grad_setup(cur_p):
+                ref_spat, _, _ = jax.lax.stop_gradient(forward_def_backbone(def_data_p, o, net_cfg))
+                ref_wall = jax.lax.stop_gradient(readout_wall(def_data_p, ref_spat, net_cfg))
+                ref_spwn = jax.lax.stop_gradient(readout_guard_spawn(def_data_p, ref_spat, net_cfg))
+
+                def loss_fn(cp):
+                    spat_out, ent_out, val_out = forward_def_backbone(cp, o, net_cfg)
+                    play_l, val_logit = readout_play_value(cp, ent_out, val_out, net_cfg)
+                    wall_r = readout_wall(cp, spat_out, net_cfg)
+                    spwn_r = readout_guard_spawn(cp, spat_out, net_cfg)
+                    logp, old_lp, kl_d, kl_m, ent = jax.vmap(
+                        eval_def_action_single, in_axes=(0, 0, 0, 0, 0, 0, 0, 0, None)
+                    )(play_l, wall_r, spwn_r, ref_play_cached, ref_wall, ref_spwn, o, a, cfg.magnet)
+                    return finalize(val_logit, logp, old_lp, kl_d, kl_m, ent)
+
+                return jax.value_and_grad(loss_fn, has_aux=True)(cur_p)
 
             has_setup = jnp.any(ph_b != PHASE_PLAY)
             (_, aux), grads = jax.lax.cond(has_setup, _grad_setup, _grad_play_only, p)
@@ -629,23 +881,23 @@ def make_train_fns(cfg: TrainConfig, net_cfg: NetConfig):
                 p, grads, opt, lr, cfg.max_grad_norm, cfg.weight_decay
             )
             aux["grad_norm"] = g_norm
-            aux["grad_clipped"] = (g_norm > cfg.max_grad_norm).astype(jnp.float32)
             return (new_p, new_opt), aux
 
-        (new_params, new_opt), mb_metrics = jax.lax.scan(
-            mb_step,
-            (params, opt_state),
-            (mb_obs, mb_actions, mb_ref_play, mb_ret_p, mb_adv, mb_mask, mb_phase),
+        (new_def_p, new_def_opt), def_mb_m = jax.lax.scan(
+            def_mb_step,
+            (params["def"], opt_state["def"]),
+            (mb_def_obs, mb_def_act, mb_def_ref, mb_def_ret, mb_def_adv, mb_def_mask, mb_def_ph),
         )
 
-        # EMA update
+        new_params = {"atk": new_atk_p, "def": new_def_p}
+        new_opt = {"atk": new_atk_opt, "def": new_def_opt}
         new_ema = jax.tree.map(
             lambda e, p: cfg.ema_decay * e + (1.0 - cfg.ema_decay) * p,
             ema_params,
             new_params,
         )
 
-        # Rollout episode stats (4 mutually exclusive endings: vip_kill, forfeit, timeout, atk_elim)
+        # Rollout episode stats
         done_f = traj.done.astype(jnp.float32)
         n_ep = jnp.sum(done_f)
         ep_denom = jnp.maximum(n_ep, 1.0)
@@ -664,41 +916,65 @@ def make_train_fns(cfg: TrainConfig, net_cfg: NetConfig):
         atk_elims = jnp.sum(done_f * is_atk_elim.astype(jnp.float32))
         mean_play_turns = jnp.sum(done_f * traj.final_play_turn.astype(jnp.float32)) / ep_denom
         mean_explored_frac = jnp.sum(traj.atk_exp_delta) / ep_denom
-        mean_kills = jnp.sum(traj.kill_delta) / ep_denom
-        mean_misses = jnp.sum(traj.miss_delta) / ep_denom
-        atk_play_mask = ((~traj.done) & (traj.phase == PHASE_PLAY) & (traj.active_team == TEAM_ATTACK)).astype(jnp.float32)
+        mean_kills = jnp.sum(traj.atk_kill_delta + traj.def_kill_delta) / ep_denom
+        mean_misses = jnp.sum(traj.atk_miss_delta + traj.def_miss_delta) / ep_denom
+        atk_play_mask = ((~traj.done) & (traj.phase == PHASE_PLAY) & is_atk_seq).astype(jnp.float32)
+        def_play_mask = ((~traj.done) & (traj.phase == PHASE_PLAY) & is_def_seq).astype(jnp.float32)
         mean_atk_out = jnp.sum(traj.atk_out_frac) / jnp.maximum(jnp.sum(atk_play_mask), 1.0)
+        mean_def_spot = jnp.sum(traj.def_spot_frac) / jnp.maximum(jnp.sum(def_play_mask), 1.0)
+
+        atk_m = {k: (jnp.max(v) if k == "ratio_max" else jnp.mean(v)) for k, v in atk_mb_m.items()}
+        def_m = {k: (jnp.max(v) if k == "ratio_max" else jnp.mean(v)) for k, v in def_mb_m.items()}
 
         metrics = {
-            k: (jnp.max(v) if k == "ratio_max" else jnp.mean(v))
-            for k, v in mb_metrics.items()
+            "loss": 0.5 * (atk_m["loss"] + def_m["loss"]),
+            "policy_loss": 0.5 * (atk_m["policy_loss"] + def_m["policy_loss"]),
+            "value_loss": 0.5 * (atk_m["value_loss"] + def_m["value_loss"]),
+            "kl_data": 0.5 * (atk_m["kl_data"] + def_m["kl_data"]),
+            "kl_magnet": 0.5 * (atk_m["kl_magnet"] + def_m["kl_magnet"]),
+            "entropy": 0.5 * (atk_m["entropy"] + def_m["entropy"]),
+            "clip_frac": 0.5 * (atk_m["clip_frac"] + def_m["clip_frac"]),
+            "ratio_mean": 0.5 * (atk_m["ratio_mean"] + def_m["ratio_mean"]),
+            "ratio_max": jnp.maximum(atk_m["ratio_max"], def_m["ratio_max"]),
+            "grad_norm": 0.5 * (atk_m["grad_norm"] + def_m["grad_norm"]),
+            "value_ev": 0.5 * (ev_atk + ev_def),
+            # Per-team diagnostics
+            "loss_atk": atk_m["loss"],
+            "loss_def": def_m["loss"],
+            "v_loss_atk": atk_m["value_loss"],
+            "v_loss_def": def_m["value_loss"],
+            "ent_atk": atk_m["entropy"],
+            "ent_def": def_m["entropy"],
+            "ev_atk": ev_atk,
+            "ev_def": ev_def,
+            "grad_norm_atk": atk_m["grad_norm"],
+            "grad_norm_def": def_m["grad_norm"],
+            # Schedules & episode stats
+            "lr": lr,
+            "temperature": temperature,
+            "aux_explore": aux_explore_weight,
+            "aux_kill": aux_kill_weight,
+            "aux_death": aux_death_weight,
+            "aux_miss": aux_miss_weight,
+            "aux_spawn": aux_spawn_weight,
+            "aux_def_spot": aux_def_spot_weight,
+            "adv_threshold": 0.5 * (adv_thresh_atk + adv_thresh_def),
+            "kept_count": kept_atk + kept_def,
+            "kept_frac": (kept_atk + kept_def) / float(N),
+            "episodes": n_ep,
+            "atk_win_rate": atk_wins / ep_denom,
+            "def_win_rate": def_wins / ep_denom,
+            "vip_kill_rate": vip_kills / ep_denom,
+            "forfeit_rate": forfeits / ep_denom,
+            "timeout_rate": timeouts / ep_denom,
+            "atk_elim_rate": atk_elims / ep_denom,
+            "mean_play_turns": mean_play_turns,
+            "explored_frac": mean_explored_frac,
+            "kills_per_game": mean_kills,
+            "misses_per_game": mean_misses,
+            "atk_out_frac": mean_atk_out,
+            "def_spot_frac": mean_def_spot,
         }
-        metrics.update(
-            {
-                "lr": lr,
-                "temperature": temperature,
-                "aux_explore": aux_explore_weight,
-                "aux_kill": aux_kill_weight,
-                "aux_miss": aux_miss_weight,
-                "aux_spawn": aux_spawn_weight,
-                "adv_threshold": adv_threshold,
-                "kept_count": jnp.sum(keep_mask),
-                "kept_frac": jnp.sum(keep_mask) / float(N),
-                "value_ev": value_ev,
-                "episodes": n_ep,
-                "atk_win_rate": atk_wins / ep_denom,
-                "def_win_rate": def_wins / ep_denom,
-                "vip_kill_rate": vip_kills / ep_denom,
-                "forfeit_rate": forfeits / ep_denom,
-                "timeout_rate": timeouts / ep_denom,
-                "atk_elim_rate": atk_elims / ep_denom,
-                "mean_play_turns": mean_play_turns,
-                "explored_frac": mean_explored_frac,
-                "kills_per_game": mean_kills,
-                "misses_per_game": mean_misses,
-                "atk_out_frac": mean_atk_out,
-            }
-        )
         return new_params, new_ema, new_opt, metrics, key_out
 
     @jax.jit(donate_argnums=(0,))
@@ -707,10 +983,12 @@ def make_train_fns(cfg: TrainConfig, net_cfg: NetConfig):
         sched_step: jax.Array,
         aux_explore_weight: jax.Array = jnp.float32(0.0),
         aux_kill_weight: jax.Array = jnp.float32(0.0),
+        aux_death_weight: jax.Array = jnp.float32(0.0),
         aux_miss_weight: jax.Array = jnp.float32(0.0),
         aux_spawn_weight: jax.Array = jnp.float32(0.0),
+        aux_def_spot_weight: jax.Array = jnp.float32(0.0),
     ):
-        final_st, traj, last_vp, last_team, key = rollout_fn(
+        final_st, traj, last_vp_atk, last_vp_def, key = rollout_fn(
             state.params, state.env_states, state.rng_key
         )
         new_params, new_ema, new_opt, metrics, key = learn_fn(
@@ -718,14 +996,16 @@ def make_train_fns(cfg: TrainConfig, net_cfg: NetConfig):
             state.ema_params,
             state.opt_state,
             traj,
-            last_vp,
-            last_team,
+            last_vp_atk,
+            last_vp_def,
             sched_step,
             key,
             aux_explore_weight,
             aux_kill_weight,
+            aux_death_weight,
             aux_miss_weight,
             aux_spawn_weight,
+            aux_def_spot_weight,
         )
         new_state = TrainState(
             params=new_params,
@@ -741,7 +1021,7 @@ def make_train_fns(cfg: TrainConfig, net_cfg: NetConfig):
         train_step,
         jax.jit(rollout_fn),
         jax.jit(learn_fn),
-        {"N": N, "K": K, "num_mb": num_mb},
+        {"N": N, "K": K_total, "K_team": k_team, "num_mb": 2 * num_mb_team, "num_mb_team": num_mb_team},
     )
 
 
@@ -752,11 +1032,15 @@ def save_checkpoint(
     payload = {
         "params": jax.device_get(state.params),
         "ema_params": jax.device_get(state.ema_params),
-        "opt_state": {"m": opt_host.m, "v": opt_host.v, "step": int(opt_host.step)},
+        "opt_state": {
+            t: {"m": opt_host[t].m, "v": opt_host[t].v, "step": int(opt_host[t].step)}
+            for t in ("atk", "def")
+        },
         "it": int(jax.device_get(state.it)),
         "decisions": int(decisions),
         "config": dataclasses.asdict(cfg),
         "net_config": dataclasses.asdict(net_cfg),
+        "dual_net": True,
     }
     tmp = path + ".tmp"
     with open(tmp, "wb") as f:
@@ -770,7 +1054,7 @@ def load_checkpoint(path: str) -> dict:
 
 
 def parse_args(argv=None) -> TrainConfig:
-    ap = argparse.ArgumentParser(description="Pure-JAX Ataraxos Trainer for 30x30 VIP Grid")
+    ap = argparse.ArgumentParser(description="Pure-JAX Dual-Network Ataraxos Trainer for 30x30 VIP Grid")
     for f in dataclasses.fields(TrainConfig):
         flag = "--" + f.name.replace("_", "-")
         if isinstance(f.default, bool):
@@ -788,7 +1072,7 @@ def main(argv=None):
 
     with open(os.path.join(cfg.run, "config.json"), "w") as f:
         json.dump(
-            {**dataclasses.asdict(cfg), "net_config": dataclasses.asdict(net_cfg)},
+            {**dataclasses.asdict(cfg), "net_config": dataclasses.asdict(net_cfg), "dual_net": True},
             f,
             indent=2,
         )
@@ -807,11 +1091,14 @@ def main(argv=None):
         params = jax.device_put(ck["params"])
         ema_params = jax.device_put(ck["ema_params"])
         os_d = ck["opt_state"]
-        opt_state = AdamState(
-            m=jax.device_put(os_d["m"]),
-            v=jax.device_put(os_d["v"]),
-            step=jnp.int32(os_d["step"]),
-        )
+        opt_state = {
+            t: AdamState(
+                m=jax.device_put(os_d[t]["m"]),
+                v=jax.device_put(os_d[t]["v"]),
+                step=jnp.int32(os_d[t]["step"]),
+            )
+            for t in ("atk", "def")
+        }
         start_it = int(ck["it"])
         start_decisions = int(ck["decisions"])
         print(f"Resumed from {cfg.resume} at iter {start_it} ({start_decisions:,} decisions)")
@@ -830,11 +1117,12 @@ def main(argv=None):
     total_decisions = start_decisions
 
     train_step, _, _, info = make_train_fns(cfg, net_cfg)
-    n_params = count_params(params)
+    n_atk = count_params(params["atk"])
+    n_def = count_params(params["def"])
     print(
-        f"Devices: {jax.devices()} | Net: {cfg.size} ({n_params / 1e6:.2f}M params, "
-        f"bf16={net_cfg.use_bf16}) | N={info['N']:,} -> K={info['K']:,} "
-        f"({info['num_mb']} x {cfg.minibatch})"
+        f"Devices: {jax.devices()} | Dual-Net: {cfg.size} "
+        f"(atk={n_atk / 1e6:.2f}M, def={n_def / 1e6:.2f}M, bf16={net_cfg.use_bf16}) | "
+        f"N={info['N']:,} -> K={info['K']:,} (2 x {info['num_mb_team']} x {cfg.minibatch})"
     )
 
     def _sched_step(it_val: int, dec_val: int) -> jax.Array:
@@ -845,13 +1133,14 @@ def main(argv=None):
         if cfg.aux_half_decisions <= 0.0:
             frac = 1.0
         else:
-            # Smooth asymptotic decay 1 / (1 + dec / half_dec): never hits 0, active for thousands of iters
             frac = 1.0 / (1.0 + dec_val / cfg.aux_half_decisions)
         return (
             jnp.float32(cfg.aux_explore_coef * frac),
             jnp.float32(cfg.aux_kill_coef * frac),
+            jnp.float32(cfg.aux_death_coef * frac),
             jnp.float32(cfg.aux_miss_coef * frac),
             jnp.float32(cfg.aux_spawn_coef * frac),
+            jnp.float32(cfg.aux_def_spot_coef * frac),
         )
 
     ema_step_fn = jax.jit(
@@ -862,13 +1151,11 @@ def main(argv=None):
     outer_ema = jax.tree.map(jnp.copy, ema_params)
 
     def _run_outer_iter(cur_state: TrainState, cur_ema: dict, it_val: int, dec_val: int):
-        """Run 1 inner chunk (games_per_iter==0) or accumulate chunks until >= games_per_iter completed games."""
         t0 = time.perf_counter()
         target_games = max(0, cfg.games_per_iter)
         chunks = 0
         ep_total = 0.0
         dec_added = 0
-        # Accumulate chunk metrics weighted by chunk count (or episodes for episode stats)
         acc_m: dict[str, float] = {}
         ep_weighted_keys = (
             "atk_win_rate",
@@ -887,9 +1174,9 @@ def main(argv=None):
 
         while True:
             cur_dec = dec_val + dec_added
-            aw_exp, aw_kill, aw_miss, aw_spwn = _aux_weights(cur_dec)
+            aw_exp, aw_kill, aw_death, aw_miss, aw_spwn, aw_spot = _aux_weights(cur_dec)
             cur_state, metrics = train_step(
-                cur_state, _sched_step(it_val, cur_dec), aw_exp, aw_kill, aw_miss, aw_spwn
+                cur_state, _sched_step(it_val, cur_dec), aw_exp, aw_kill, aw_death, aw_miss, aw_spwn, aw_spot
             )
             m = {k: float(v) for k, v in jax.device_get(metrics).items()}
             chunks += 1
@@ -944,13 +1231,13 @@ def main(argv=None):
         if it_num % cfg.log_every == 0:
             print(
                 f"it={it_num:5d} | {row['env_steps_per_s']:8,.0f} sps ({dt:.2f}s) | "
-                f"loss={m['loss']:.4f} (pi={m['policy_loss']:.4f} v={m['value_loss']:.4f}) | "
-                f"kl={m['kl_data']:.4f} ent={m['entropy']:.3f} clip={m['clip_frac']:.3f} | "
-                f"ev={m['value_ev']:.3f} | ep={int(m['episodes']):5d} "
+                f"loss={m['loss']:.4f} (atk={m['loss_atk']:.4f} def={m['loss_def']:.4f}) | "
+                f"ev=({m['ev_atk']:.3f}/{m['ev_def']:.3f}) kl={m['kl_data']:.4f} ent={m['entropy']:.3f} | "
+                f"ep={int(m['episodes']):5d} "
                 f"atk={m['atk_win_rate']:.2f} (vip={m['vip_kill_rate']:.2f} forf={m['forfeit_rate']:.2f}) "
                 f"to={m['timeout_rate']:.2f} elim={m['atk_elim_rate']:.2f} "
-                f"exp={m['explored_frac']:.2f} out={m['atk_out_frac']:.2f} kpg={m['kills_per_game']:.2f} mpg={m['misses_per_game']:.1f} turns={m['mean_play_turns']:.1f} | "
-                f"kept={m['kept_frac']:.2f} g={m['grad_norm']:.3f}",
+                f"exp={m['explored_frac']:.2f} out={m['atk_out_frac']:.2f} spot={m['def_spot_frac']:.2f} kpg={m['kills_per_game']:.2f} mpg={m['misses_per_game']:.1f} turns={m['mean_play_turns']:.1f} | "
+                f"kept={m['kept_frac']:.2f} g=({m['grad_norm_atk']:.3f}/{m['grad_norm_def']:.3f})",
                 flush=True,
             )
 
@@ -962,7 +1249,11 @@ def main(argv=None):
         it_num += 1
         total_decisions += dec_delta
         if i == 0:
-            print(f"Compiled + outer iter 1 in {dt:.2f}s ({int(metrics_host['chunks'])} chunks, {int(metrics_host['episodes']):,} games)", flush=True)
+            print(
+                f"Compiled + outer iter 1 in {dt:.2f}s "
+                f"({int(metrics_host['chunks'])} chunks, {int(metrics_host['episodes']):,} games)",
+                flush=True,
+            )
         log_row(it_num, total_decisions, dec_delta, dt, metrics_host)
 
         if cfg.save_every > 0 and it_num % cfg.save_every == 0:

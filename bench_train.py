@@ -64,24 +64,24 @@ def profile_config(
     learn_dt = 0.0
     if split_profile:
         # Warmup compile rollout & learn separately
-        final_st, traj, last_vp, last_team, k_out = rollout_fn(params, env_states, k_run)
-        jax.block_until_ready(last_vp)
+        final_st, traj, last_vp_atk, last_vp_def, k_out = rollout_fn(params, env_states, k_run)
+        jax.block_until_ready(last_vp_atk)
         p2, e2, o2, m2, _ = learn_fn(
-            params, ema_params, opt_state, traj, last_vp, last_team,
+            params, ema_params, opt_state, traj, last_vp_atk, last_vp_def,
             jnp.float32(0.0), k_out,
         )
         jax.block_until_ready(m2)
 
         t0 = time.perf_counter()
         for _ in range(iters):
-            final_st, traj, last_vp, last_team, k_out = rollout_fn(params, final_st, k_out)
-            jax.block_until_ready(last_vp)
+            final_st, traj, last_vp_atk, last_vp_def, k_out = rollout_fn(params, final_st, k_out)
+            jax.block_until_ready(last_vp_atk)
         roll_dt = (time.perf_counter() - t0) / iters
 
         t0 = time.perf_counter()
         for _ in range(iters):
             p2, e2, o2, m2, k_out = learn_fn(
-                p2, e2, o2, traj, last_vp, last_team,
+                p2, e2, o2, traj, last_vp_atk, last_vp_def,
                 jnp.float32(1.0), k_out,
             )
             jax.block_until_ready(m2)

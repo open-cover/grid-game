@@ -34,10 +34,8 @@ from env import reset as env_reset, step as env_step
 from policy import (
     NET_SIZES,
     NetConfig,
-    extract_compact_obs,
-    forward_batch,
     init_policy_params,
-    sample_from_logits,
+    sample_actions,
 )
 
 
@@ -178,10 +176,8 @@ def make_setup_rollout(net_cfg: NetConfig, n_envs: int):
         def step_fn(carry, _):
             s, k = carry
             k, k_act = jax.random.split(k)
-            obs = jax.vmap(extract_compact_obs)(s)
-            play_l, wall_r, spawn_r, _ = forward_batch(params, obs, net_cfg)
-            acts, _ = jax.vmap(sample_from_logits)(
-                play_l, wall_r, spawn_r, obs, jax.random.split(k_act, n_envs)
+            acts = jax.vmap(sample_actions, in_axes=(None, 0, 0, None))(
+                params, s, jax.random.split(k_act, n_envs), net_cfg
             )
             nxt = jax.vmap(env_step)(s, acts)
             return (nxt, k), None
