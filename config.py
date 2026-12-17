@@ -69,6 +69,8 @@ PHASE_PLAY = 3       # Alternating simultaneous move+rotate turns
 
 # VIP placement mode: False = random in reset(), True = Defense setup net places VIP in PHASE_PLACE_VIP
 DEF_PLACES_VIP = False
+# Whether Attack starts with the VIP's exact 1-hot location (True) or full ~spawn belief (False)
+VIP_REVEALED_AT_START = True
 
 # Winner codes
 WINNER_NONE = -1

@@ -776,12 +776,10 @@ def forward_atk(atk_params: dict, atk_obs: AtkObs, cfg: NetConfig):
 
     dt = jnp.bfloat16 if cfg.use_bf16 else jnp.float32
     b = spatial.shape[0]
-    # Exact 1-hot unit masks from ally_live planes (no token inputs)
-    ally_live = spatial[:, :, :, ATK_ALLY_LIVE_START : ATK_ALLY_LIVE_START + MAX_ATTACKERS * 4]
-    unit_mask = jnp.sum(
-        ally_live.reshape(b, GRID_SIZE, GRID_SIZE, MAX_ATTACKERS, 4), axis=-1
-    ).astype(dt)  # (B, 30, 30, 4)
-    unit_feats = jnp.einsum("bhwc,bhwi->bic", f_out, unit_mask)  # (B, 4, C_fine)
+    # Direct cell readout at living ally coordinates (exact match to ally_live 1-hot mask)
+    b_idx = jnp.arange(b, dtype=jnp.int32)[:, None]
+    pos = atk_obs.ally_pos.astype(jnp.int32)
+    unit_feats = f_out[b_idx, pos[:, :, 0], pos[:, :, 1]] * atk_obs.ally_alive[:, :, None].astype(dt)  # (B, 4, C_fine)
 
     ah = jax.tree.map(lambda a: a.astype(dt), atk_params["action_head"])
     vh = jax.tree.map(lambda a: a.astype(dt), atk_params["value_head"])
@@ -798,11 +796,9 @@ def forward_def(def_params: dict, def_obs: DefObs, cfg: NetConfig):
 
     dt = jnp.bfloat16 if cfg.use_bf16 else jnp.float32
     b = spatial.shape[0]
-    ally_live = spatial[:, :, :, DEF_ALLY_LIVE_START : DEF_ALLY_LIVE_START + MAX_DEFENDERS * 4]
-    unit_mask = jnp.sum(
-        ally_live.reshape(b, GRID_SIZE, GRID_SIZE, MAX_DEFENDERS, 4), axis=-1
-    ).astype(dt)  # (B, 30, 30, 4)
-    unit_feats = jnp.einsum("bhwc,bhwi->bic", f_out, unit_mask)  # (B, 4, C_fine)
+    b_idx = jnp.arange(b, dtype=jnp.int32)[:, None]
+    pos = def_obs.ally_pos.astype(jnp.int32)
+    unit_feats = f_out[b_idx, pos[:, :, 0], pos[:, :, 1]] * def_obs.ally_alive[:, :, None].astype(dt)  # (B, 4, C_fine)
 
     vip_h = jax.tree.map(lambda a: a.astype(dt), def_params["vip_action_head"])
     grd_h = jax.tree.map(lambda a: a.astype(dt), def_params["guard_action_head"])

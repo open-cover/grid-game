@@ -19,6 +19,7 @@ import argparse
 import dataclasses
 from dataclasses import dataclass
 import json
+import math
 import os
 import pickle
 import time
@@ -49,6 +50,7 @@ from env import (
     clone_setup_for_playout,
     reset as env_reset,
     step as env_step,
+    step_setup as env_step_setup,
 )
 from policy import (
     NET_SIZES,
@@ -127,9 +129,10 @@ class TrainConfig:
     aux_explore_coef: float = 0.0
     aux_kill_coef: float = 0.0
     aux_death_coef: float = 0.0
-    aux_miss_coef: float = 0.0
     aux_spawn_coef: float = 0.0
     aux_def_spot_coef: float = 0.0
+    aux_tabs_inv_coef: float = 0.0
+    aux_tabs_ent_coef: float = 0.0
     aux_half_decisions: float = 1.5e9
 
     # Loop & checkpointing
@@ -179,10 +182,12 @@ class PlayRolloutBatch(NamedTuple):
     atk_exp_delta: jax.Array     # (T_play, B) float32
     atk_kill_delta: jax.Array    # (T_play, B) float32
     def_kill_delta: jax.Array    # (T_play, B) float32
-    atk_miss_delta: jax.Array    # (T_play, B) float32
-    def_miss_delta: jax.Array    # (T_play, B) float32
     atk_out_frac: jax.Array      # (T_play, B) float32
     def_spot_frac: jax.Array     # (T_play, B) float32
+    atk_tabs_inv: jax.Array      # (T_play, B) float32
+    atk_tabs_ent: jax.Array      # (T_play, B) float32
+    def_tabs_inv: jax.Array      # (T_play, B) float32
+    def_tabs_ent: jax.Array      # (T_play, B) float32
 
 
 def resolve_net_config(cfg: TrainConfig) -> NetConfig:
@@ -433,7 +438,7 @@ def make_train_fns(cfg: TrainConfig, net_cfg: NetConfig):
             acts, _ = jax.vmap(sample_setup)(
                 wall_raw, ng_logit, spawn_raw, obs_t, jax.random.split(k_act, M)
             )
-            nxt = jax.vmap(env_step)(st, acts)
+            nxt = jax.vmap(env_step_setup)(st, acts)
             step_rec = (obs_t, acts, jax.nn.sigmoid(val_logit), active)
             return (nxt, k), step_rec
 
@@ -526,8 +531,6 @@ def make_train_fns(cfg: TrainConfig, net_cfg: NetConfig):
             def_kill_delta = jnp.where(
                 active_play, jnp.maximum(0.0, prev_atk_alive - new_atk_alive), 0.0
             )
-            atk_miss_delta = jnp.zeros((B,), dtype=jnp.float32)
-            def_miss_delta = jnp.zeros((B,), dtype=jnp.float32)
 
             atk_pos_n = nxt.pos[:, :MAX_ATTACKERS, :]
             atk_out_box = (atk_pos_n[:, :, 0] >= SPAWN_SIZE) | (atk_pos_n[:, :, 1] >= SPAWN_SIZE)
@@ -545,22 +548,54 @@ def make_train_fns(cfg: TrainConfig, net_cfg: NetConfig):
                 0.0,
             )
 
+            # Per-enemy belief tracking ("tabs") scores in [0, 1]
+            # Dead (count=0) and spotted (count=1) both map to ent=0 -> score=1.0.
+            _log_max_cells = math.log(float(GRID_SIZE * GRID_SIZE))
+
+            def _tabs_scores(possible: jax.Array, n_enemies: jax.Array, mask: jax.Array):
+                k = possible.shape[1]
+                counts = jnp.sum(possible, axis=(-2, -1)).astype(jnp.float32)
+                ent = jnp.log(jnp.maximum(counts, 1.0))
+                slot_valid = (jnp.arange(k, dtype=jnp.int32)[None, :] < n_enemies[:, None]).astype(
+                    jnp.float32
+                )
+                denom = jnp.maximum(n_enemies.astype(jnp.float32), 1.0)
+                inv_s = jnp.sum((1.0 / (1.0 + ent)) * slot_valid, axis=-1) / denom
+                ent_s = (
+                    jnp.sum(jnp.maximum(0.0, 1.0 - ent / _log_max_cells) * slot_valid, axis=-1)
+                    / denom
+                )
+                return jnp.where(mask, inv_s, 0.0), jnp.where(mask, ent_s, 0.0)
+
+            atk_tabs_inv, atk_tabs_ent = _tabs_scores(
+                nxt.atk_def_possible, nxt.n_defenders, active_play & is_atk
+            )
+            def_tabs_inv, def_tabs_ent = _tabs_scores(
+                nxt.def_atk_possible, nxt.n_attackers, active_play & is_def
+            )
+
             # Record first playout outcome per slot for setup target
             _, def_term_step = _terminal_scores(winner, final_pt, cfg.max_turns, cfg.timer_bonus)
             newly_recorded = (~first_done) & just_done
             next_first_done = first_done | just_done
             next_first_def_term = jnp.where(newly_recorded, def_term_step, first_def_term)
 
-            # Auto-reset completed playouts back onto their same built map (zero wasted turns)
-            recloned = jax.vmap(clone_setup_for_playout)(
-                base_play_st, jax.random.split(k_rst_p, B)
-            )
-            carry_st = jax.tree.map(
-                lambda r_a, n_a: jnp.where(
-                    just_done.reshape((B,) + (1,) * (r_a.ndim - 1)), r_a, n_a
-                ),
-                recloned,
-                nxt,
+            # Auto-reset completed playouts back onto their same built map (skip when none finished)
+            def _do_reclone(args):
+                n_st, k_r = args
+                recloned = jax.vmap(clone_setup_for_playout)(
+                    base_play_st, jax.random.split(k_r, B)
+                )
+                return jax.tree.map(
+                    lambda r_a, n_a: jnp.where(
+                        just_done.reshape((B,) + (1,) * (r_a.ndim - 1)), r_a, n_a
+                    ),
+                    recloned,
+                    n_st,
+                )
+
+            carry_st = jax.lax.cond(
+                jnp.any(just_done), _do_reclone, lambda args: args[0], (nxt, k_rst_p)
             )
 
             step_rec = PlayRolloutBatch(
@@ -579,10 +614,12 @@ def make_train_fns(cfg: TrainConfig, net_cfg: NetConfig):
                 atk_exp_delta=atk_exp_delta,
                 atk_kill_delta=atk_kill_delta,
                 def_kill_delta=def_kill_delta,
-                atk_miss_delta=atk_miss_delta,
-                def_miss_delta=def_miss_delta,
                 atk_out_frac=atk_out_frac,
                 def_spot_frac=def_spot_frac,
+                atk_tabs_inv=atk_tabs_inv,
+                atk_tabs_ent=atk_tabs_ent,
+                def_tabs_inv=def_tabs_inv,
+                def_tabs_ent=def_tabs_ent,
             )
             return (carry_st, next_first_done, next_first_def_term, k), step_rec
 
@@ -632,9 +669,10 @@ def make_train_fns(cfg: TrainConfig, net_cfg: NetConfig):
         aux_explore_weight: jax.Array = jnp.float32(0.0),
         aux_kill_weight: jax.Array = jnp.float32(0.0),
         aux_death_weight: jax.Array = jnp.float32(0.0),
-        aux_miss_weight: jax.Array = jnp.float32(0.0),
         aux_spawn_weight: jax.Array = jnp.float32(0.0),
         aux_def_spot_weight: jax.Array = jnp.float32(0.0),
+        aux_tabs_inv_weight: jax.Array = jnp.float32(0.0),
+        aux_tabs_ent_weight: jax.Array = jnp.float32(0.0),
     ):
         atk_term_p, def_term_p = _terminal_scores(
             play_traj.winner, play_traj.final_play_turn, cfg.max_turns, cfg.timer_bonus
@@ -642,14 +680,16 @@ def make_train_fns(cfg: TrainConfig, net_cfg: NetConfig):
         atk_own_aux = (
             aux_explore_weight * play_traj.atk_exp_delta
             + aux_kill_weight * play_traj.atk_kill_delta
-            - aux_miss_weight * play_traj.atk_miss_delta
             + aux_spawn_weight * play_traj.atk_out_frac
+            + aux_tabs_inv_weight * play_traj.atk_tabs_inv
+            + aux_tabs_ent_weight * play_traj.atk_tabs_ent
         )
         atk_opp_aux = -aux_death_weight * play_traj.def_kill_delta
         def_own_aux = (
             aux_kill_weight * play_traj.def_kill_delta
-            - aux_miss_weight * play_traj.def_miss_delta
             + aux_def_spot_weight * play_traj.def_spot_frac
+            + aux_tabs_inv_weight * play_traj.def_tabs_inv
+            + aux_tabs_ent_weight * play_traj.def_tabs_ent
         )
         def_opp_aux = -aux_death_weight * play_traj.atk_kill_delta
 
@@ -888,13 +928,14 @@ def make_train_fns(cfg: TrainConfig, net_cfg: NetConfig):
         mean_play_turns = jnp.sum(play_traj.final_play_turn.astype(jnp.float32) * done_f) / play_ep_denom
         mean_explored_frac = jnp.sum(play_traj.atk_exp_delta) / play_ep_denom
         mean_kills = jnp.sum(play_traj.atk_kill_delta + play_traj.def_kill_delta) / play_ep_denom
-        mean_misses = jnp.sum(play_traj.atk_miss_delta + play_traj.def_miss_delta) / play_ep_denom
-        mean_atk_out = jnp.sum(play_traj.atk_out_frac) / jnp.maximum(
-            jnp.sum(play_traj.has_dec_atk.astype(jnp.float32)), 1.0
-        )
-        mean_def_spot = jnp.sum(play_traj.def_spot_frac) / jnp.maximum(
-            jnp.sum(play_traj.has_dec_def.astype(jnp.float32)), 1.0
-        )
+        atk_dec_denom = jnp.maximum(jnp.sum(play_traj.has_dec_atk.astype(jnp.float32)), 1.0)
+        def_dec_denom = jnp.maximum(jnp.sum(play_traj.has_dec_def.astype(jnp.float32)), 1.0)
+        mean_atk_out = jnp.sum(play_traj.atk_out_frac) / atk_dec_denom
+        mean_def_spot = jnp.sum(play_traj.def_spot_frac) / def_dec_denom
+        mean_atk_tabs_inv = jnp.sum(play_traj.atk_tabs_inv) / atk_dec_denom
+        mean_atk_tabs_ent = jnp.sum(play_traj.atk_tabs_ent) / atk_dec_denom
+        mean_def_tabs_inv = jnp.sum(play_traj.def_tabs_inv) / def_dec_denom
+        mean_def_tabs_ent = jnp.sum(play_traj.def_tabs_ent) / def_dec_denom
 
         atk_m = {k: (jnp.max(v) if k == "ratio_max" else jnp.mean(v)) for k, v in atk_mb_m.items()}
         def_m = {k: (jnp.max(v) if k == "ratio_max" else jnp.mean(v)) for k, v in def_mb_m.items()}
@@ -934,9 +975,10 @@ def make_train_fns(cfg: TrainConfig, net_cfg: NetConfig):
             "aux_explore": aux_explore_weight,
             "aux_kill": aux_kill_weight,
             "aux_death": aux_death_weight,
-            "aux_miss": aux_miss_weight,
             "aux_spawn": aux_spawn_weight,
             "aux_def_spot": aux_def_spot_weight,
+            "aux_tabs_inv": aux_tabs_inv_weight,
+            "aux_tabs_ent": aux_tabs_ent_weight,
             "adv_threshold": (thr_atk + thr_def + thr_set) / 3.0,
             "kept_count": kept_atk + kept_def + kept_set,
             "kept_frac": (kept_atk + kept_def + kept_set) / float(N_total),
@@ -950,9 +992,12 @@ def make_train_fns(cfg: TrainConfig, net_cfg: NetConfig):
             "mean_play_turns": mean_play_turns,
             "explored_frac": mean_explored_frac,
             "kills_per_game": mean_kills,
-            "misses_per_game": mean_misses,
             "atk_out_frac": mean_atk_out,
             "def_spot_frac": mean_def_spot,
+            "atk_tabs_inv": mean_atk_tabs_inv,
+            "atk_tabs_ent": mean_atk_tabs_ent,
+            "def_tabs_inv": mean_def_tabs_inv,
+            "def_tabs_ent": mean_def_tabs_ent,
         }
         return new_params, new_ema, new_opt, metrics, key_out
 
@@ -963,9 +1008,10 @@ def make_train_fns(cfg: TrainConfig, net_cfg: NetConfig):
         aux_explore_weight: jax.Array = jnp.float32(0.0),
         aux_kill_weight: jax.Array = jnp.float32(0.0),
         aux_death_weight: jax.Array = jnp.float32(0.0),
-        aux_miss_weight: jax.Array = jnp.float32(0.0),
         aux_spawn_weight: jax.Array = jnp.float32(0.0),
         aux_def_spot_weight: jax.Array = jnp.float32(0.0),
+        aux_tabs_inv_weight: jax.Array = jnp.float32(0.0),
+        aux_tabs_ent_weight: jax.Array = jnp.float32(0.0),
     ):
         setup_traj, play_traj, last_vp_atk, last_vp_def, key = rollout_fn(
             state.params, state.rng_key
@@ -983,9 +1029,10 @@ def make_train_fns(cfg: TrainConfig, net_cfg: NetConfig):
             aux_explore_weight,
             aux_kill_weight,
             aux_death_weight,
-            aux_miss_weight,
             aux_spawn_weight,
             aux_def_spot_weight,
+            aux_tabs_inv_weight,
+            aux_tabs_ent_weight,
         )
         new_state = TrainState(
             params=new_params,
@@ -1123,9 +1170,10 @@ def main(argv=None):
             jnp.float32(cfg.aux_explore_coef * frac),
             jnp.float32(cfg.aux_kill_coef * frac),
             jnp.float32(cfg.aux_death_coef * frac),
-            jnp.float32(cfg.aux_miss_coef * frac),
             jnp.float32(cfg.aux_spawn_coef * frac),
             jnp.float32(cfg.aux_def_spot_coef * frac),
+            jnp.float32(cfg.aux_tabs_inv_coef * frac),
+            jnp.float32(cfg.aux_tabs_ent_coef * frac),
         )
 
     ema_step_fn = jax.jit(
@@ -1151,16 +1199,23 @@ def main(argv=None):
             "mean_play_turns",
             "explored_frac",
             "kills_per_game",
-            "misses_per_game",
         )
         max_keys = ("ratio_max",)
         sum_keys = ("episodes", "kept_count")
 
         while True:
             cur_dec = dec_val + dec_added
-            aw_exp, aw_kill, aw_death, aw_miss, aw_spwn, aw_spot = _aux_weights(cur_dec)
+            aw_exp, aw_kill, aw_death, aw_spwn, aw_spot, aw_tinv, aw_tent = _aux_weights(cur_dec)
             cur_state, metrics = train_step(
-                cur_state, _sched_step(it_val, cur_dec), aw_exp, aw_kill, aw_death, aw_miss, aw_spwn, aw_spot
+                cur_state,
+                _sched_step(it_val, cur_dec),
+                aw_exp,
+                aw_kill,
+                aw_death,
+                aw_spwn,
+                aw_spot,
+                aw_tinv,
+                aw_tent,
             )
             m = {k: float(v) for k, v in jax.device_get(metrics).items()}
             chunks += 1
