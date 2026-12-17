@@ -15,6 +15,7 @@ import re
 import subprocess
 import threading
 import time
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -35,6 +36,7 @@ from config import (
     PHASE_PLACE_VIP,
     PHASE_WALLS,
     PHASE_SPAWN_DEF,
+    PHASE_PLAY,
     WALLS_PER_SETUP_TURN,
     WALL_BUDGET,
     WALL_SETUP_TURNS,
@@ -44,22 +46,41 @@ from config import (
     DEF_BLOCKER_TURNS,
     DEF_BLOCKER_MAX_TURNS,
 )
-from env import reset as env_reset, step as env_step, is_blocker_mask
+from env import (
+    reset as env_reset,
+    step as env_step,
+    is_blocker_mask,
+    active_wall_bucket,
+    valid_vip_spawn_mask,
+    valid_wall_cell_mask,
+    valid_wall_adj_mask,
+    valid_defender_spawn_mask,
+)
 from policy import NET_SIZES, NetConfig, init_policy_params, sample_actions
 
-VIEWER_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "viewer", "index.html")
+VIEWER_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "viewer", "index.html"
+)
 MAX_JUMP_STEPS = 2000
 
 
-@jax.jit
-def _jit_reset(key, max_turns, wall_budget, n_attackers, n_defenders):
+@partial(jax.jit, static_argnames=("def_places_vip",))
+def _jit_reset(
+    key, max_turns, wall_budget, n_attackers, n_defenders, def_places_vip=DEF_PLACES_VIP
+):
     return env_reset(
         key,
         max_turns=max_turns,
         wall_budget=wall_budget,
         n_attackers=n_attackers,
         n_defenders=n_defenders,
+        def_places_vip=def_places_vip,
     )
+
+
+@jax.jit
+def _jit_step_manual(state, actions):
+    return env_step(state, actions)
 
 
 def _make_jit_step_policy(net_cfg: NetConfig):
@@ -84,15 +105,21 @@ def _pack_u8_unit(arr) -> str:
     return base64.b64encode(u8.tobytes()).decode("ascii")
 
 
-def _pack_frame(state, last_actions=None, prev_phase=None, prev_def_placed=None) -> dict:
+def _pack_frame(
+    state, last_actions=None, prev_phase=None, prev_def_placed=None
+) -> dict:
     pos = np.asarray(jax.device_get(state.pos), dtype=np.int32).tolist()
     facing = np.asarray(jax.device_get(state.facing), dtype=np.int32).tolist()
     alive = np.asarray(jax.device_get(state.alive), dtype=np.bool_).tolist()
     dead = np.asarray(jax.device_get(state.dead), dtype=np.bool_).tolist()
-    blocker = np.asarray(jax.device_get(is_blocker_mask(state)), dtype=np.bool_).tolist()
+    blocker = np.asarray(
+        jax.device_get(is_blocker_mask(state)), dtype=np.bool_
+    ).tolist()
     rot_cd = np.asarray(jax.device_get(state.rot_cd), dtype=np.int32).tolist()
     move_cd = np.asarray(jax.device_get(state.move_cd), dtype=np.int32).tolist()
-    stationary_turns = np.asarray(jax.device_get(state.stationary_turns), dtype=np.int32).tolist()
+    stationary_turns = np.asarray(
+        jax.device_get(state.stationary_turns), dtype=np.int32
+    ).tolist()
     budget = np.asarray(jax.device_get(state.budget), dtype=np.int32).tolist()
     grid_u8 = np.asarray(jax.device_get(state.grid), dtype=np.uint8)
     grid_b64 = base64.b64encode(grid_u8.tobytes()).decode("ascii")
@@ -108,7 +135,9 @@ def _pack_frame(state, last_actions=None, prev_phase=None, prev_def_placed=None)
     atk_eh = np.asarray(jax.device_get(state.atk_enemy_heat), dtype=np.float32)
     def_eh = np.asarray(jax.device_get(state.def_enemy_heat), dtype=np.float32)
     atk_enemy_heat_b64 = _pack_u8_unit(
-        np.max(atk_eh[1:], axis=(0, 1)) if atk_eh.shape[0] > 1 else np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.float32)
+        np.max(atk_eh[1:], axis=(0, 1))
+        if atk_eh.shape[0] > 1
+        else np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.float32)
     )
     atk_vip_heat_b64 = _pack_u8_unit(np.max(atk_eh[0], axis=0))
     def_enemy_heat_b64 = _pack_u8_unit(np.max(def_eh, axis=(0, 1)))
@@ -222,9 +251,11 @@ class GameSession:
         self.wall_budget = list(WALL_BUDGET)
         self.n_attackers = N_ATTACKERS
         self.n_defenders = N_DEFENDERS
+        self.def_places_vip = bool(DEF_PLACES_VIP)
         self.wall_setup_turns = WALL_SETUP_TURNS
         self.setup_turns = TOTAL_SETUP_TURNS
         self.history: list[dict] = []
+        self.setup_states: dict[int, tuple] = {}
         self.reset(seed, self.max_turns)
 
     def _load_ckpt(self, path: str) -> bool:
@@ -240,7 +271,9 @@ class GameSession:
         nc = dict(ck["net_config"])
         nc["use_bf16"] = nc.get("use_bf16", False) and (jax.default_backend() == "gpu")
         new_cfg = NetConfig(**nc)
-        key_name = "ema_params" if (self.weights == "ema" and "ema_params" in ck) else "params"
+        key_name = (
+            "ema_params" if (self.weights == "ema" and "ema_params" in ck) else "params"
+        )
         self.loaded_params = jax.device_put(ck[key_name])
         self.loaded_path = path
         self.loaded_mtime = mtime
@@ -268,6 +301,7 @@ class GameSession:
         wall_budget: list[int] | tuple[int, int, int] | None = None,
         n_attackers: int | None = None,
         n_defenders: int | None = None,
+        def_places_vip: bool | None = None,
     ) -> dict:
         with self.lock:
             self._maybe_reload_latest()
@@ -278,6 +312,8 @@ class GameSession:
                 self.n_attackers = max(1, min(MAX_ATTACKERS, int(n_attackers)))
             if n_defenders is not None:
                 self.n_defenders = max(1, min(MAX_DEFENDERS, int(n_defenders)))
+            if def_places_vip is not None:
+                self.def_places_vip = bool(def_places_vip)
             max_total_walls = max(
                 0, GRID_SIZE * GRID_SIZE - SPAWN_SIZE * SPAWN_SIZE - self.n_defenders
             )
@@ -302,7 +338,7 @@ class GameSession:
                 sum(self.wall_budget) + WALLS_PER_SETUP_TURN - 1
             ) // WALLS_PER_SETUP_TURN
             self.setup_turns = (
-                (1 if DEF_PLACES_VIP else 0)
+                (1 if self.def_places_vip else 0)
                 + self.wall_setup_turns
                 + (self.n_defenders - 1)
             )
@@ -319,10 +355,14 @@ class GameSession:
                 np.asarray(self.wall_budget, dtype=np.int32),
                 np.int32(self.n_attackers),
                 np.int32(self.n_defenders),
+                def_places_vip=self.def_places_vip,
             )
             self.rng_key = k_run
             frame0 = _pack_frame(self.state, last_actions=None)
             self.history = [frame0]
+            self.setup_states = {}
+            if int(self.state.phase) != PHASE_PLAY and not bool(self.state.done):
+                self.setup_states[0] = (self.state, self.rng_key)
             return self._meta_payload(frame0, from_history=False)
 
     def get_meta(self) -> dict:
@@ -344,14 +384,16 @@ class GameSession:
             "vip_index": VIP_INDEX,
             "wall_setup_turns": self.wall_setup_turns,
             "setup_turns": self.setup_turns,
-            "def_places_vip": DEF_PLACES_VIP,
+            "def_places_vip": self.def_places_vip,
             "blocker_turns": DEF_BLOCKER_TURNS,
             "blocker_max_turns": DEF_BLOCKER_MAX_TURNS,
             "initial_budget": list(self.wall_budget),
             "max_total_walls": self.max_total_walls,
             "max_turns": self.max_turns,
             "max_turn": len(self.history) - 1,
-            "checkpoint": os.path.basename(self.loaded_path) if self.loaded_path else "",
+            "checkpoint": (
+                os.path.basename(self.loaded_path) if self.loaded_path else ""
+            ),
             "checkpoint_iter": self.loaded_iter,
             "from_history": from_history,
             "frame": frame,
@@ -377,7 +419,9 @@ class GameSession:
                 prev_phase = int(self.state.phase)
                 prev_def_placed = int(self.state.def_placed)
                 self.rng_key, k_step = jax.random.split(self.rng_key)
-                self.state, acts = self._jit_step_policy(self.state, self.params, k_step)
+                self.state, acts = self._jit_step_policy(
+                    self.state, self.params, k_step
+                )
                 frame = _pack_frame(
                     self.state,
                     last_actions=jax.device_get(acts),
@@ -385,6 +429,11 @@ class GameSession:
                     prev_def_placed=prev_def_placed,
                 )
                 self.history.append(frame)
+                if int(self.state.phase) != PHASE_PLAY and not bool(self.state.done):
+                    self.setup_states[len(self.history) - 1] = (
+                        self.state,
+                        self.rng_key,
+                    )
 
             new_latest = len(self.history) - 1
             return {
@@ -409,7 +458,9 @@ class GameSession:
                     prev_phase = int(self.state.phase)
                     prev_def_placed = int(self.state.def_placed)
                     self.rng_key, k_step = jax.random.split(self.rng_key)
-                    self.state, acts = self._jit_step_policy(self.state, self.params, k_step)
+                    self.state, acts = self._jit_step_policy(
+                        self.state, self.params, k_step
+                    )
                     frame = _pack_frame(
                         self.state,
                         last_actions=jax.device_get(acts),
@@ -417,6 +468,13 @@ class GameSession:
                         prev_def_placed=prev_def_placed,
                     )
                     self.history.append(frame)
+                    if int(self.state.phase) != PHASE_PLAY and not bool(
+                        self.state.done
+                    ):
+                        self.setup_states[len(self.history) - 1] = (
+                            self.state,
+                            self.rng_key,
+                        )
             new_latest = len(self.history) - 1
             end = min(start + count, new_latest + 1)
             return {
@@ -425,6 +483,113 @@ class GameSession:
                 "start": start,
                 "frames": self.history[start:end],
             }
+
+    def manual_setup_step(
+        self, turn: int, y: int, x: int, facing: int = 0
+    ) -> tuple[dict, int]:
+        with self.lock:
+            turn = int(turn)
+            y = int(y)
+            x = int(x)
+            facing = int(facing) % 4
+            if not (0 <= y < GRID_SIZE and 0 <= x < GRID_SIZE):
+                return {"error": f"Coordinates ({y}, {x}) out of bounds"}, 400
+            if turn not in self.setup_states:
+                return {"error": f"Turn {turn} is not available for manual setup"}, 400
+
+            state_t, rng_t = self.setup_states[turn]
+            phase = int(state_t.phase)
+            if bool(state_t.done) or phase == PHASE_PLAY:
+                return {
+                    "error": "Manual actions are only supported during the setup phase"
+                }, 400
+
+            actions = np.zeros(N_AGENTS, dtype=np.int32)
+            cell_idx = y * GRID_SIZE + x
+
+            if phase == PHASE_PLACE_VIP:
+                mask = np.asarray(
+                    jax.device_get(valid_vip_spawn_mask(state_t)), dtype=np.bool_
+                )
+                if not mask[y, x]:
+                    return {"error": f"Illegal VIP placement at ({y}, {x})"}, 400
+                actions[0] = cell_idx * 4 + facing
+            elif phase == PHASE_WALLS:
+                budget_np = np.asarray(jax.device_get(state_t.budget), dtype=np.int32)
+                if int(np.sum(budget_np)) <= 0:
+                    return {"error": "No wall budget remaining"}, 400
+                valid_all = np.asarray(
+                    jax.device_get(valid_wall_cell_mask(state_t)), dtype=np.bool_
+                )
+                if not valid_all[y, x]:
+                    return {"error": f"Illegal wall placement at ({y}, {x})"}, 400
+                bucket = int(jax.device_get(active_wall_bucket(state_t.budget)))
+                if bucket == 0:
+                    variant = 0
+                elif bucket == 1:
+                    variant = 1
+                else:
+                    variant = 2 + facing
+                tile_type = variant + 1
+
+                # Continue active wall stroke if 8-adjacent (and matching 1-way dir), else start new stroke
+                wall_group_np = np.asarray(
+                    jax.device_get(state_t.wall_group), dtype=np.bool_
+                )
+                adj_mask = np.asarray(
+                    jax.device_get(valid_wall_adj_mask(state_t)), dtype=np.bool_
+                )
+                can_continue = bool(np.any(wall_group_np) and adj_mask[y, x])
+                if can_continue and bucket == 2:
+                    grid_np = np.asarray(jax.device_get(state_t.grid), dtype=np.int32)
+                    group_tile = int(np.max(np.where(wall_group_np, grid_np, 3)))
+                    if tile_type != group_tile:
+                        can_continue = False
+                new_group_flag = 0 if can_continue else 1
+                actions[0] = cell_idx * N_WALL_TYPES + variant
+                actions[1] = new_group_flag
+            elif phase == PHASE_SPAWN_DEF:
+                mask = np.asarray(
+                    jax.device_get(valid_defender_spawn_mask(state_t)), dtype=np.bool_
+                )
+                if not mask[y, x]:
+                    return {"error": f"Illegal defender spawn at ({y}, {x})"}, 400
+                actions[0] = cell_idx * 4 + facing
+            else:
+                return {"error": f"Unsupported phase {phase}"}, 400
+
+            prev_phase = phase
+            prev_def_placed = int(state_t.def_placed)
+            next_state = _jit_step_manual(
+                state_t, jax.numpy.asarray(actions, dtype=jax.numpy.int32)
+            )
+
+            # Branch history from turn -> turn + 1
+            self.history = self.history[: turn + 1]
+            for k in list(self.setup_states.keys()):
+                if k > turn:
+                    del self.setup_states[k]
+
+            frame = _pack_frame(
+                next_state,
+                last_actions=actions,
+                prev_phase=prev_phase,
+                prev_def_placed=prev_def_placed,
+            )
+            self.history.append(frame)
+            self.state = next_state
+            self.rng_key = rng_t
+            new_latest = len(self.history) - 1
+            if int(next_state.phase) != PHASE_PLAY and not bool(next_state.done):
+                self.setup_states[new_latest] = (next_state, self.rng_key)
+
+            return {
+                "max_turn": new_latest,
+                "max_turns": self.max_turns,
+                "from_history": False,
+                "truncated": True,
+                "frame": frame,
+            }, 200
 
 
 def make_handler(session: GameSession):
@@ -510,15 +675,26 @@ def make_handler(session: GameSession):
                     except ValueError:
                         n_defenders = None
                 wall_budget = None
-                if any(k in qs for k in ("budget_opaque", "budget_glass", "budget_oneway")):
+                if any(
+                    k in qs for k in ("budget_opaque", "budget_glass", "budget_oneway")
+                ):
                     wb = list(session.wall_budget)
-                    for idx, key in enumerate(("budget_opaque", "budget_glass", "budget_oneway")):
+                    for idx, key in enumerate(
+                        ("budget_opaque", "budget_glass", "budget_oneway")
+                    ):
                         if key in qs:
                             try:
                                 wb[idx] = max(0, int(qs[key][0]))
                             except ValueError:
                                 pass
                     wall_budget = wb
+                def_places_vip = None
+                if "def_places_vip" in qs:
+                    val = qs["def_places_vip"][0].strip().lower()
+                    if val in ("1", "true", "yes", "def"):
+                        def_places_vip = True
+                    elif val in ("0", "false", "no", "random", "rand"):
+                        def_places_vip = False
                 self._send_json(
                     session.reset(
                         seed,
@@ -526,8 +702,27 @@ def make_handler(session: GameSession):
                         wall_budget=wall_budget,
                         n_attackers=n_attackers,
                         n_defenders=n_defenders,
+                        def_places_vip=def_places_vip,
                     )
                 )
+                return
+
+            if parsed.path == "/api/manual_setup":
+                length = int(self.headers.get("Content-Length", "0"))
+                if length <= 0 or length > 64 * 1024:
+                    self._send_json({"error": "invalid payload size"}, status=400)
+                    return
+                try:
+                    payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                    turn = int(payload["turn"])
+                    y = int(payload["y"])
+                    x = int(payload["x"])
+                    facing = int(payload.get("facing", 0))
+                except (ValueError, KeyError, TypeError) as exc:
+                    self._send_json({"error": f"invalid request: {exc}"}, status=400)
+                    return
+                data, status = session.manual_setup_step(turn, y, x, facing=facing)
+                self._send_json(data, status=status)
                 return
 
             if parsed.path == "/api/export_gif":
@@ -600,7 +795,11 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-turns", type=int, default=DEFAULT_MAX_TURNS)
     parser.add_argument("--checkpoint", default="", help="Path to trained ckpt*.pkl")
-    parser.add_argument("--watch-dir", default="", help="Run dir to auto-reload latest ckpt*.pkl on reset")
+    parser.add_argument(
+        "--watch-dir",
+        default="",
+        help="Run dir to auto-reload latest ckpt*.pkl on reset",
+    )
     parser.add_argument("--weights", default="ema", choices=["ema", "params"])
     args = parser.parse_args()
 

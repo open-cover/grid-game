@@ -227,6 +227,30 @@
       </div>
     </div>
 
+    <div class="card" id="manualSetupCard">
+      <div class="row-between">
+        <span class="card-title">Manual Setup</span>
+        <span id="manualSetupType" class="badge def">—</span>
+      </div>
+      <div class="row">
+        <button id="btnPlaceMode" style="flex:1;" title="Toggle clicking/dragging on the grid to place walls, VIP, or guards (Shortcut: P)">Place Mode: OFF</button>
+      </div>
+      <div class="row" id="facingRow">
+        <span class="hint" style="white-space:nowrap;">Facing (R):</span>
+        <button id="faceBtn0" class="btn-mini active" style="flex:1;">N</button>
+        <button id="faceBtn1" class="btn-mini" style="flex:1;">E</button>
+        <button id="faceBtn2" class="btn-mini" style="flex:1;">S</button>
+        <button id="faceBtn3" class="btn-mini" style="flex:1;">W</button>
+      </div>
+      <div class="row">
+        <button id="btnNetStep" style="flex:1;" title="Let the network take 1 setup turn">Net Step (+1)</button>
+        <button id="btnDeferSetup" style="flex:1;" title="Let the network finish the rest of the setup phase">Finish Setup (Net)</button>
+      </div>
+      <div id="manualSetupHint" class="hint">
+        Toggle Place Mode to click/drag walls, VIP, or guards. Interleave freely with Net Step, Auto, or Finish Setup.
+      </div>
+    </div>
+
     <div class="card">
       <span class="card-title">View / Line of Sight</span>
       <div class="row">
@@ -294,6 +318,11 @@
         <input id="defCountInput" type="number" min="1" max="4" step="1" value="4" title="Starting defenders (incl. VIP)" />
       </div>
       <div class="row">
+        <span class="hint" style="white-space:nowrap;">VIP:</span>
+        <button id="vipModeRand" class="active" style="flex:1;" title="Randomly placed VIP at reset">Random</button>
+        <button id="vipModeDef" style="flex:1;" title="Defense places VIP in PHASE_PLACE_VIP">Def Placed</button>
+      </div>
+      <div class="row">
         <span id="wallsLabel" class="hint" style="white-space:nowrap;" title="Total wall budget (Opaque / 2-Way / 1-Way)">Walls:</span>
         <input id="budgetOpaqueInput" type="number" min="0" max="860" step="1" value="144" title="Opaque wall budget" placeholder="Opq" />
         <input id="budgetGlassInput" type="number" min="0" max="860" step="1" value="24" title="2-way glass budget" placeholder="2-Way" />
@@ -332,7 +361,7 @@
         <div class="leg-item"><span class="swatch" style="background:transparent; border:2px solid #f97316; border-radius:50%;"></span>Blocker</div>
       </div>
       <div class="hint">
-        Shortcuts: <b>←</b> Prev · <b>→</b> / <b>Space</b> Next (Manual) · <b>A</b> Toggle Auto/Manual
+        Shortcuts: <b>←</b> Prev · <b>→</b> / <b>Space</b> Next (Manual) · <b>A</b> Auto/Manual · <b>P</b> Place Mode · <b>R</b> Rotate
       </div>
     </div>
   </aside>
@@ -387,6 +416,13 @@ let currentDefEnemyHeat = null; // Uint8Array(H * W), 0..255
 let maxTurn = 0;
 let autoMode = true;
 let inFlight = false;
+let sessionEpoch = 0;
+let placeMode = false;
+let manualFacing = 0; // 0=N, 1=E, 2=S, 3=W
+let hoverCell = null; // { y, x } or null
+let isDraggingWall = false;
+let dragQueue = [];
+let manualSubmitting = false;
 let pov = "god"; // "god" | "atk" | "def"
 let selectedAgent = null;
 const overlays = {
@@ -562,8 +598,188 @@ function applyFramePayload(data) {
   document.getElementById("btnNext").disabled = currentFrame.done;
   document.getElementById("btnSkipSetup").disabled =
     currentFrame.phase === PHASE_PLAY || currentFrame.done || meta.setup_turns <= 0;
+  updateManualSetupUI();
   updateSelectedInfo();
   render();
+}
+
+function isInSetupPhase() {
+  return Boolean(currentFrame && !currentFrame.done && currentFrame.phase !== PHASE_PLAY);
+}
+
+function getActiveWallBucket() {
+  if (!currentFrame || !currentFrame.budget) return 0;
+  const [b0, b1] = currentFrame.budget;
+  if (b0 > 0) return 0;
+  if (b1 > 0) return 1;
+  return 2;
+}
+
+function manualNeedsFacing() {
+  if (!isInSetupPhase()) return false;
+  if (currentFrame.phase === PHASE_PLACE_VIP || currentFrame.phase === PHASE_SPAWN_DEF) return true;
+  if (currentFrame.phase === PHASE_WALLS && getActiveWallBucket() === 2) return true;
+  return false;
+}
+
+function isCellLegalForManualSetup(y, x) {
+  if (!meta || !currentFrame || !currentGrid || !isInSetupPhase()) return false;
+  const G = meta.grid_size;
+  if (y < 0 || y >= G || x < 0 || x >= G) return false;
+  const idx = y * G + x;
+  if (currentGrid[idx] !== TILE_EMPTY) return false;
+  if (currentFrame.phase === PHASE_PLACE_VIP) {
+    const forb = meta.spawn_size + meta.vip_spawn_min_dist;
+    return !(y < forb && x < forb);
+  }
+  if (currentFrame.phase === PHASE_WALLS) {
+    const [b0, b1, b2] = currentFrame.budget;
+    if (b0 + b1 + b2 <= 0) return false;
+    if (y < meta.spawn_size && x < meta.spawn_size) return false;
+    if (
+      currentFrame.alive[meta.vip_index] &&
+      currentFrame.pos[meta.vip_index][0] === y &&
+      currentFrame.pos[meta.vip_index][1] === x
+    ) {
+      return false;
+    }
+    return true;
+  }
+  if (currentFrame.phase === PHASE_SPAWN_DEF) {
+    if (y < meta.spawn_size && x < meta.spawn_size) return false;
+    if (currentReachable && !currentReachable[idx]) return false;
+    for (let a = 0; a < meta.n_agents; a++) {
+      if (currentFrame.alive[a] && currentFrame.pos[a][0] === y && currentFrame.pos[a][1] === x) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+function setPlaceMode(on) {
+  placeMode = Boolean(on);
+  if (placeMode && autoMode && isInSetupPhase()) {
+    setMode(false);
+  }
+  updateManualSetupUI();
+  render();
+}
+
+function setManualFacing(dir) {
+  manualFacing = ((dir % 4) + 4) % 4;
+  for (let i = 0; i < 4; i++) {
+    document.getElementById(`faceBtn${i}`).classList.toggle("active", i === manualFacing);
+  }
+  updateManualSetupUI();
+  render();
+}
+
+function updateManualSetupUI() {
+  const inSetup = isInSetupPhase();
+  const typeBadge = document.getElementById("manualSetupType");
+  const btnPlace = document.getElementById("btnPlaceMode");
+  const btnNetStep = document.getElementById("btnNetStep");
+  const btnDefer = document.getElementById("btnDeferSetup");
+  const hint = document.getElementById("manualSetupHint");
+  const needsFace = manualNeedsFacing();
+
+  btnPlace.classList.toggle("active", placeMode && inSetup);
+  btnPlace.textContent = placeMode ? "Place Mode: ON" : "Place Mode: OFF";
+  btnPlace.disabled = !inSetup;
+  btnNetStep.disabled = !inSetup;
+  btnDefer.disabled = !inSetup || !meta || meta.setup_turns <= 0;
+
+  for (let i = 0; i < 4; i++) {
+    const fb = document.getElementById(`faceBtn${i}`);
+    fb.disabled = !needsFace;
+    fb.classList.toggle("active", i === manualFacing);
+  }
+
+  if (!currentFrame) {
+    typeBadge.textContent = "—";
+    typeBadge.className = "badge def";
+    return;
+  }
+  if (!inSetup) {
+    typeBadge.textContent = currentFrame.done ? "DONE" : "PLAY PHASE";
+    typeBadge.className = "badge history";
+    hint.textContent = "Setup complete. Play phase is network-only (use Prev Turn to revisit setup).";
+    return;
+  }
+
+  const dirName = DIR_NAMES[manualFacing];
+  if (currentFrame.phase === PHASE_PLACE_VIP) {
+    typeBadge.textContent = `VIP (${dirName})`;
+    typeBadge.className = "badge live";
+    hint.textContent = placeMode
+      ? "Click any cell outside the VIP forbidden zone to place the VIP. Press R to rotate."
+      : "Enable Place Mode (P) to place the VIP manually, or use Net Step / Finish Setup.";
+  } else if (currentFrame.phase === PHASE_WALLS) {
+    const b = getActiveWallBucket();
+    const label = b === 0 ? "OPAQUE WALL" : (b === 1 ? "2-WAY GLASS" : `1-WAY GLASS (${dirName})`);
+    typeBadge.textContent = label;
+    typeBadge.className = "badge def";
+    hint.textContent = placeMode
+      ? "Click or drag on empty cells to place walls. Prev Turn undoes; Net Step / Auto / Finish Setup hands off to the network."
+      : "Enable Place Mode (P) to place walls manually, or use Net Step / Finish Setup.";
+  } else if (currentFrame.phase === PHASE_SPAWN_DEF) {
+    typeBadge.textContent = `GUARD #${currentFrame.def_placed} (${dirName})`;
+    typeBadge.className = "badge def";
+    hint.textContent = placeMode
+      ? "Click any reachable empty cell outside spawn to place the guard. Press R to rotate."
+      : "Enable Place Mode (P) to place guards manually, or use Net Step / Finish Setup.";
+  }
+}
+
+async function submitManualSetup(y, x) {
+  if (!meta || !currentFrame || !isInSetupPhase()) return false;
+  if (!isCellLegalForManualSetup(y, x)) return false;
+  if (autoMode) setMode(false);
+  if (manualSubmitting) return false;
+  manualSubmitting = true;
+  try {
+    const res = await fetch("/api/manual_setup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        turn: currentFrame.turn,
+        y,
+        x,
+        facing: manualFacing,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      document.getElementById("manualSetupHint").textContent = data.error || "Illegal placement.";
+      return false;
+    }
+    sessionEpoch++;
+    for (const k of Array.from(frameCache.keys())) {
+      if (k >= data.frame.turn) frameCache.delete(k);
+    }
+    frameCache.set(data.frame.turn, {
+      max_turn: data.max_turn,
+      max_turns: data.max_turns,
+      frame: data.frame,
+    });
+    applyFramePayload(data);
+    return true;
+  } finally {
+    manualSubmitting = false;
+  }
+}
+
+async function flushDragQueue() {
+  while (dragQueue.length > 0) {
+    if (!placeMode || !isInSetupPhase() || currentFrame.phase !== PHASE_WALLS) {
+      dragQueue = [];
+      break;
+    }
+    const next = dragQueue.shift();
+    await submitManualSetup(next.y, next.x);
+  }
 }
 
 function updateSelectedInfo() {
@@ -612,9 +828,11 @@ const BATCH_COUNT = 24;
 
 function prefetchBatch(start) {
   if (prefetchPromise) return prefetchPromise;
+  const epoch = sessionEpoch;
   prefetchPromise = fetch(`/api/turns?start=${Math.max(0, start)}&count=${BATCH_COUNT}`)
     .then(r => (r.ok ? r.json() : null))
     .then(data => {
+      if (epoch !== sessionEpoch) return null;
       if (data && Array.isArray(data.frames)) {
         for (const f of data.frames) frameCache.set(f.turn, { max_turn: data.max_turn, max_turns: data.max_turns, frame: f });
       }
@@ -698,6 +916,13 @@ function clampWallInputs(changedEl = null) {
   if (lbl) lbl.title = `Total wall budget: ${total} / ${maxTotal} max placeable cells`;
 }
 
+let defPlacesVip = false;
+function setVipMode(val) {
+  defPlacesVip = Boolean(val);
+  document.getElementById("vipModeRand").classList.toggle("active", !defPlacesVip);
+  document.getElementById("vipModeDef").classList.toggle("active", defPlacesVip);
+}
+
 function syncEnvInputs(m) {
   document.getElementById("seedInput").value = m.seed;
   document.getElementById("limitInput").value = m.max_turns;
@@ -707,6 +932,7 @@ function syncEnvInputs(m) {
   defEl.max = m.n_defenders;
   atkEl.value = m.ep_attackers ?? m.n_attackers;
   defEl.value = m.ep_defenders ?? m.n_defenders;
+  setVipMode(Boolean(m.def_places_vip));
   if (Array.isArray(m.initial_budget) && m.initial_budget.length === 3) {
     document.getElementById("budgetOpaqueInput").value = m.initial_budget[0];
     document.getElementById("budgetGlassInput").value = m.initial_budget[1];
@@ -721,6 +947,7 @@ function readEnvInputs() {
     maxTurns: parse("limitInput"),
     nAttackers: parse("atkCountInput"),
     nDefenders: parse("defCountInput"),
+    defPlacesVip,
     budgetOpaque: parse("budgetOpaqueInput"),
     budgetGlass: parse("budgetGlassInput"),
     budgetOneway: parse("budgetOnewayInput"),
@@ -733,6 +960,7 @@ async function resetWorld(seed, opts = {}) {
   while (inFlight) await new Promise(r => setTimeout(r, 10));
   inFlight = true;
   try {
+    sessionEpoch++;
     frameCache.clear();
     const params = new URLSearchParams();
     if (seed !== undefined && !Number.isNaN(seed)) params.set("seed", seed);
@@ -744,6 +972,9 @@ async function resetWorld(seed, opts = {}) {
     }
     if (opts.nDefenders !== undefined && !Number.isNaN(opts.nDefenders) && opts.nDefenders > 0) {
       params.set("n_defenders", opts.nDefenders);
+    }
+    if (opts.defPlacesVip !== undefined) {
+      params.set("def_places_vip", opts.defPlacesVip ? "1" : "0");
     }
     if (opts.budgetOpaque !== undefined && !Number.isNaN(opts.budgetOpaque) && opts.budgetOpaque >= 0) {
       params.set("budget_opaque", opts.budgetOpaque);
@@ -1149,6 +1380,72 @@ function render() {
     ctx.fillText("\u263A\uFE0E", 0, cell * 0.04);
     ctx.restore();
   }
+
+  // Manual setup zone hints & hover ghost preview
+  if (placeMode && isInSetupPhase()) {
+    if (currentFrame.phase === PHASE_PLACE_VIP) {
+      const forb = (meta.spawn_size + meta.vip_spawn_min_dist) * cell;
+      ctx.save();
+      ctx.fillStyle = "rgba(255, 92, 108, 0.06)";
+      ctx.fillRect(0, 0, forb, forb);
+      ctx.strokeStyle = "rgba(255, 92, 108, 0.45)";
+      ctx.setLineDash([5, 5]);
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(0.5, 0.5, forb - 1, forb - 1);
+      ctx.restore();
+    } else if (currentFrame.phase === PHASE_SPAWN_DEF && currentReachable) {
+      ctx.fillStyle = "rgba(5, 7, 12, 0.35)";
+      for (let y = 0; y < G; y++) {
+        for (let x = 0; x < G; x++) {
+          if (!currentReachable[y * G + x]) {
+            ctx.fillRect(x * cell, y * cell, cell, cell);
+          }
+        }
+      }
+    }
+
+    if (hoverCell) {
+      const { y: hy, x: hx } = hoverCell;
+      if (hy >= 0 && hy < G && hx >= 0 && hx < G) {
+        const legal = isCellLegalForManualSetup(hy, hx);
+        const cx = hx * cell;
+        const cy = hy * cell;
+        ctx.save();
+        if (legal) {
+          ctx.globalAlpha = 0.65;
+          if (currentFrame.phase === PHASE_WALLS) {
+            const b = getActiveWallBucket();
+            if (b === 0) {
+              ctx.fillStyle = "#566075";
+              ctx.fillRect(cx + 0.5, cy + 0.5, cell - 1, cell - 1);
+            } else if (b === 1) {
+              ctx.fillStyle = "rgba(56, 232, 255, 0.28)";
+              ctx.fillRect(cx, cy, cell, cell);
+              ctx.strokeStyle = "rgba(56, 232, 255, 0.85)";
+              ctx.lineWidth = 1;
+              ctx.strokeRect(cx + 0.5, cy + 0.5, cell - 1, cell - 1);
+            } else {
+              drawOneWayGlass(cx, cy, cell, TILE_ONEWAY_N + manualFacing);
+            }
+          } else {
+            const isVip = currentFrame.phase === PHASE_PLACE_VIP;
+            const angle = DIR_ANGLES[manualFacing];
+            ctx.translate((hx + 0.5) * cell, (hy + 0.5) * cell);
+            ctx.rotate(angle - Math.PI / 2);
+            ctx.fillStyle = isVip ? "#facc15" : "#ff5c6c";
+            ctx.font = `bold ${Math.round(cell * 1.18)}px "DejaVu Sans Mono", "Courier New", monospace`;
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.fillText("\u263A\uFE0E", 0, cell * 0.04);
+          }
+        }
+        ctx.restore();
+        ctx.strokeStyle = legal ? "#4ade80" : "#ff5c6c";
+        ctx.lineWidth = 2;
+        ctx.strokeRect(cx + 1, cy + 1, cell - 2, cell - 2);
+      }
+    }
+  }
 }
 
 // Event bindings
@@ -1228,6 +1525,21 @@ for (const id of ["budgetOpaqueInput", "budgetGlassInput", "budgetOnewayInput"])
   el.addEventListener("change", () => clampWallInputs(el));
 }
 document.getElementById("defCountInput").addEventListener("change", () => clampWallInputs());
+
+document.getElementById("vipModeRand").onclick = () => {
+  if (!defPlacesVip) return;
+  setVipMode(false);
+  clampWallInputs();
+  const s = parseInt(document.getElementById("seedInput").value, 10);
+  resetWorld(Number.isNaN(s) ? undefined : s, readEnvInputs());
+};
+document.getElementById("vipModeDef").onclick = () => {
+  if (defPlacesVip) return;
+  setVipMode(true);
+  clampWallInputs();
+  const s = parseInt(document.getElementById("seedInput").value, 10);
+  resetWorld(Number.isNaN(s) ? undefined : s, readEnvInputs());
+};
 
 document.getElementById("btnReset").onclick = () => {
   clampWallInputs();
@@ -1452,8 +1764,73 @@ async function exportGif() {
 }
 document.getElementById("btnExportGif").onclick = exportGif;
 
+document.getElementById("btnPlaceMode").onclick = () => setPlaceMode(!placeMode);
+for (let i = 0; i < 4; i++) {
+  document.getElementById(`faceBtn${i}`).onclick = () => setManualFacing(i);
+}
+document.getElementById("btnNetStep").onclick = () => {
+  if (!currentFrame || !isInSetupPhase()) return;
+  if (autoMode) setMode(false);
+  fetchTurn(currentFrame.turn + 1);
+};
+document.getElementById("btnDeferSetup").onclick = () => {
+  if (!meta || !isInSetupPhase()) return;
+  if (autoMode) setMode(false);
+  fetchTurn(meta.setup_turns);
+};
+
+function canvasEventToCell(e) {
+  if (!meta) return null;
+  const rect = canvas.getBoundingClientRect();
+  const x = Math.floor(((e.clientX - rect.left) / rect.width) * meta.grid_size);
+  const y = Math.floor(((e.clientY - rect.top) / rect.height) * meta.grid_size);
+  if (y < 0 || y >= meta.grid_size || x < 0 || x >= meta.grid_size) return null;
+  return { y, x };
+}
+
+canvas.addEventListener("mousemove", (e) => {
+  const cell = canvasEventToCell(e);
+  if (!hoverCell || !cell || hoverCell.y !== cell.y || hoverCell.x !== cell.x) {
+    hoverCell = cell;
+    if (placeMode && isInSetupPhase()) render();
+  }
+  if (isDraggingWall && cell && placeMode && isInSetupPhase() && currentFrame.phase === PHASE_WALLS) {
+    const last = dragQueue[dragQueue.length - 1];
+    if (!last || last.y !== cell.y || last.x !== cell.x) {
+      dragQueue.push(cell);
+      if (!manualSubmitting) flushDragQueue();
+    }
+  }
+});
+
+canvas.addEventListener("mouseleave", () => {
+  hoverCell = null;
+  isDraggingWall = false;
+  if (placeMode && isInSetupPhase()) render();
+});
+
+canvas.addEventListener("mousedown", (e) => {
+  if (e.button !== 0) return;
+  if (!placeMode || !isInSetupPhase()) return;
+  const cell = canvasEventToCell(e);
+  if (!cell) return;
+  e.preventDefault();
+  if (currentFrame.phase === PHASE_WALLS) {
+    isDraggingWall = true;
+    dragQueue.push(cell);
+    if (!manualSubmitting) flushDragQueue();
+  } else {
+    submitManualSetup(cell.y, cell.x);
+  }
+});
+
+window.addEventListener("mouseup", () => {
+  isDraggingWall = false;
+});
+
 canvas.addEventListener("click", (e) => {
   if (!meta || !currentFrame) return;
+  if (placeMode && isInSetupPhase()) return;
   const rect = canvas.getBoundingClientRect();
   const sx = ((e.clientX - rect.left) / rect.width) * meta.grid_size;
   const sy = ((e.clientY - rect.top) / rect.height) * meta.grid_size;
@@ -1487,6 +1864,10 @@ window.addEventListener("keydown", (e) => {
     document.getElementById("btnNext").click();
   } else if (e.key.toLowerCase() === "a") {
     setMode(!autoMode);
+  } else if (e.key.toLowerCase() === "p") {
+    if (isInSetupPhase()) setPlaceMode(!placeMode);
+  } else if (e.key.toLowerCase() === "r") {
+    if (manualNeedsFacing()) setManualFacing((manualFacing + 1) % 4);
   }
 });
 
