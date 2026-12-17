@@ -995,7 +995,11 @@ def step(state: EnvState, actions: jax.Array) -> EnvState:
         max_turns=state.max_turns,
         winner=jnp.where(already_done, state.winner, next_winner),
         done=already_done | next_done,
-        vis=jnp.where(already_done, state.vis, next_vis),
+        vis=jnp.where(
+            already_done,
+            state.vis,
+            jnp.where(in_play, next_vis, jnp.zeros_like(next_vis)),
+        ),
         vip_unseen_def_turns=jnp.where(already_done, state.vip_unseen_def_turns, next_vip_unseen),
     )
 
