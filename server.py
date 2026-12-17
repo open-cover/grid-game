@@ -25,6 +25,8 @@ from config import (
     GRID_SIZE,
     SPAWN_SIZE,
     VIP_SPAWN_MIN_DIST,
+    MAX_ATTACKERS,
+    MAX_DEFENDERS,
     N_ATTACKERS,
     N_DEFENDERS,
     N_AGENTS,
@@ -38,6 +40,9 @@ from config import (
     WALL_SETUP_TURNS,
     TOTAL_SETUP_TURNS,
     DEFAULT_MAX_TURNS,
+    DEF_PLACES_VIP,
+    DEF_BLOCKER_TURNS,
+    DEF_BLOCKER_MAX_TURNS,
 )
 from env import reset as env_reset, step as env_step, is_blocker_mask
 from policy import NET_SIZES, NetConfig, init_policy_params, sample_actions
@@ -47,8 +52,14 @@ MAX_JUMP_STEPS = 2000
 
 
 @jax.jit
-def _jit_reset(key, max_turns):
-    return env_reset(key, max_turns=max_turns)
+def _jit_reset(key, max_turns, wall_budget, n_attackers, n_defenders):
+    return env_reset(
+        key,
+        max_turns=max_turns,
+        wall_budget=wall_budget,
+        n_attackers=n_attackers,
+        n_defenders=n_defenders,
+    )
 
 
 def _make_jit_step_policy(net_cfg: NetConfig):
@@ -77,12 +88,20 @@ def _pack_frame(state, last_actions=None, prev_phase=None, prev_def_placed=None)
     pos = np.asarray(jax.device_get(state.pos), dtype=np.int32).tolist()
     facing = np.asarray(jax.device_get(state.facing), dtype=np.int32).tolist()
     alive = np.asarray(jax.device_get(state.alive), dtype=np.bool_).tolist()
+    dead = np.asarray(jax.device_get(state.dead), dtype=np.bool_).tolist()
     blocker = np.asarray(jax.device_get(is_blocker_mask(state)), dtype=np.bool_).tolist()
+    rot_cd = np.asarray(jax.device_get(state.rot_cd), dtype=np.int32).tolist()
+    move_cd = np.asarray(jax.device_get(state.move_cd), dtype=np.int32).tolist()
+    stationary_turns = np.asarray(jax.device_get(state.stationary_turns), dtype=np.int32).tolist()
     budget = np.asarray(jax.device_get(state.budget), dtype=np.int32).tolist()
     grid_u8 = np.asarray(jax.device_get(state.grid), dtype=np.uint8)
     grid_b64 = base64.b64encode(grid_u8.tobytes()).decode("ascii")
     vis_b64 = _pack_bits(state.vis)
     atk_explored_b64 = _pack_bits(state.atk_explored)
+    reachable_b64 = _pack_bits(state.reachable)
+    wall_group_b64 = _pack_bits(state.wall_group)
+    atk_def_possible_b64 = _pack_bits(state.atk_def_possible)
+    def_atk_possible_b64 = _pack_bits(state.def_atk_possible)
     atk_vip_possible_b64 = _pack_bits(state.atk_def_possible[0])
     atk_vis_recency_b64 = _pack_u8_unit(state.atk_vis_recency)
     def_vis_recency_b64 = _pack_u8_unit(state.def_vis_recency)
@@ -131,13 +150,23 @@ def _pack_frame(state, last_actions=None, prev_phase=None, prev_def_placed=None)
         "pos": pos,
         "facing": facing,
         "alive": alive,
+        "dead": dead,
         "blocker": blocker,
+        "rot_cd": rot_cd,
+        "move_cd": move_cd,
+        "stationary_turns": stationary_turns,
+        "n_attackers": int(state.n_attackers),
+        "n_defenders": int(state.n_defenders),
         "last_actions": last_actions_list,
         "last_placed": last_placed,
         "last_spawned": last_spawned,
         "grid_b64": grid_b64,
         "vis_b64": vis_b64,
         "atk_explored_b64": atk_explored_b64,
+        "reachable_b64": reachable_b64,
+        "wall_group_b64": wall_group_b64,
+        "atk_def_possible_b64": atk_def_possible_b64,
+        "def_atk_possible_b64": def_atk_possible_b64,
         "atk_vip_possible_b64": atk_vip_possible_b64,
         "atk_vis_recency_b64": atk_vis_recency_b64,
         "def_vis_recency_b64": def_vis_recency_b64,
@@ -190,6 +219,10 @@ class GameSession:
         self.params = None
         self.state = None
         self.rng_key = None
+        self.wall_budget = list(WALL_BUDGET)
+        self.n_attackers = N_ATTACKERS
+        self.n_defenders = N_DEFENDERS
+        self.wall_setup_turns = WALL_SETUP_TURNS
         self.setup_turns = TOTAL_SETUP_TURNS
         self.history: list[dict] = []
         self.reset(seed, self.max_turns)
@@ -228,12 +261,51 @@ class GameSession:
             if latest:
                 self._load_ckpt(latest)
 
-    def reset(self, seed: int, max_turns: int | None = None) -> dict:
+    def reset(
+        self,
+        seed: int,
+        max_turns: int | None = None,
+        wall_budget: list[int] | tuple[int, int, int] | None = None,
+        n_attackers: int | None = None,
+        n_defenders: int | None = None,
+    ) -> dict:
         with self.lock:
             self._maybe_reload_latest()
             self.seed = int(seed)
             if max_turns is not None:
                 self.max_turns = max(1, int(max_turns))
+            if n_attackers is not None:
+                self.n_attackers = max(1, min(MAX_ATTACKERS, int(n_attackers)))
+            if n_defenders is not None:
+                self.n_defenders = max(1, min(MAX_DEFENDERS, int(n_defenders)))
+            max_total_walls = max(
+                0, GRID_SIZE * GRID_SIZE - SPAWN_SIZE * SPAWN_SIZE - self.n_defenders
+            )
+            if wall_budget is not None and len(wall_budget) == 3:
+                remaining = max_total_walls
+                clamped = []
+                for v in wall_budget:
+                    c = max(0, min(int(v), remaining))
+                    clamped.append(c)
+                    remaining -= c
+                self.wall_budget = clamped
+            else:
+                remaining = max_total_walls
+                clamped = []
+                for v in self.wall_budget:
+                    c = max(0, min(int(v), remaining))
+                    clamped.append(c)
+                    remaining -= c
+                self.wall_budget = clamped
+            self.max_total_walls = max_total_walls
+            self.wall_setup_turns = (
+                sum(self.wall_budget) + WALLS_PER_SETUP_TURN - 1
+            ) // WALLS_PER_SETUP_TURN
+            self.setup_turns = (
+                (1 if DEF_PLACES_VIP else 0)
+                + self.wall_setup_turns
+                + (self.n_defenders - 1)
+            )
             key = jax.random.PRNGKey(self.seed)
             k_env, k_pol, k_run = jax.random.split(key, 3)
             self.params = (
@@ -241,7 +313,13 @@ class GameSession:
                 if self.loaded_params is not None
                 else init_policy_params(k_pol, self.net_cfg)
             )
-            self.state = _jit_reset(k_env, self.max_turns)
+            self.state = _jit_reset(
+                k_env,
+                self.max_turns,
+                np.asarray(self.wall_budget, dtype=np.int32),
+                np.int32(self.n_attackers),
+                np.int32(self.n_defenders),
+            )
             self.rng_key = k_run
             frame0 = _pack_frame(self.state, last_actions=None)
             self.history = [frame0]
@@ -260,11 +338,17 @@ class GameSession:
             "vip_spawn_min_dist": VIP_SPAWN_MIN_DIST,
             "n_attackers": N_ATTACKERS,
             "n_defenders": N_DEFENDERS,
+            "ep_attackers": self.n_attackers,
+            "ep_defenders": self.n_defenders,
             "n_agents": N_AGENTS,
             "vip_index": VIP_INDEX,
-            "wall_setup_turns": WALL_SETUP_TURNS,
+            "wall_setup_turns": self.wall_setup_turns,
             "setup_turns": self.setup_turns,
-            "initial_budget": list(WALL_BUDGET),
+            "def_places_vip": DEF_PLACES_VIP,
+            "blocker_turns": DEF_BLOCKER_TURNS,
+            "blocker_max_turns": DEF_BLOCKER_MAX_TURNS,
+            "initial_budget": list(self.wall_budget),
+            "max_total_walls": self.max_total_walls,
             "max_turns": self.max_turns,
             "max_turn": len(self.history) - 1,
             "checkpoint": os.path.basename(self.loaded_path) if self.loaded_path else "",
@@ -413,7 +497,37 @@ def make_handler(session: GameSession):
                         max_turns = max(1, int(qs["max_turns"][0]))
                     except ValueError:
                         max_turns = None
-                self._send_json(session.reset(seed, max_turns=max_turns))
+                n_attackers = None
+                if "n_attackers" in qs:
+                    try:
+                        n_attackers = int(qs["n_attackers"][0])
+                    except ValueError:
+                        n_attackers = None
+                n_defenders = None
+                if "n_defenders" in qs:
+                    try:
+                        n_defenders = int(qs["n_defenders"][0])
+                    except ValueError:
+                        n_defenders = None
+                wall_budget = None
+                if any(k in qs for k in ("budget_opaque", "budget_glass", "budget_oneway")):
+                    wb = list(session.wall_budget)
+                    for idx, key in enumerate(("budget_opaque", "budget_glass", "budget_oneway")):
+                        if key in qs:
+                            try:
+                                wb[idx] = max(0, int(qs[key][0]))
+                            except ValueError:
+                                pass
+                    wall_budget = wb
+                self._send_json(
+                    session.reset(
+                        seed,
+                        max_turns=max_turns,
+                        wall_budget=wall_budget,
+                        n_attackers=n_attackers,
+                        n_defenders=n_defenders,
+                    )
+                )
                 return
 
             if parsed.path == "/api/export_gif":

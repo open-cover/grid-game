@@ -242,12 +242,18 @@
 
     <div class="card">
       <div class="row-between">
-        <span class="card-title">Heatmaps &amp; Belief</span>
-        <button id="btnClearOverlays" class="btn-mini" title="Turn off all heatmap overlays">Clear</button>
+        <span class="card-title">Input Planes &amp; Belief</span>
+        <button id="btnClearOverlays" class="btn-mini" title="Turn off all plane overlays">Clear</button>
       </div>
       <div class="overlay-grid">
-        <button id="ovVipPossible" class="ov-btn" title="Sound VIP possibility mask (Attack info only)">
+        <button id="ovVipPossible" class="ov-btn" title="Attack's sound VIP possibility mask (atk_def_possible[0])">
           <span class="ov-dot" style="background:#facc15;"></span>VIP Possible
+        </button>
+        <button id="ovGuardPossible" class="ov-btn" title="Attack's sound guard possibility mask (union, or selected guard)">
+          <span class="ov-dot" style="background:#fb923c;"></span>Guard Possible
+        </button>
+        <button id="ovAtkPossible" class="ov-btn" title="Defense's sound attacker possibility mask (union, or selected attacker)">
+          <span class="ov-dot" style="background:#60a5fa;"></span>Atk Possible
         </button>
         <button id="ovVipHeat" class="ov-btn" title="Attack's decaying last-seen VIP heatmap">
           <span class="ov-dot" style="background:#f59e0b;"></span>VIP Heat
@@ -255,23 +261,43 @@
         <button id="ovAtkEnemyHeat" class="ov-btn" title="Attack's decaying non-VIP guard heatmap">
           <span class="ov-dot" style="background:#fb7185;"></span>Guard Heat
         </button>
-        <button id="ovAtkRecency" class="ov-btn" title="Attack's decaying vision recency / freshness">
-          <span class="ov-dot" style="background:#2dd4bf;"></span>Atk Recency
-        </button>
         <button id="ovDefEnemyHeat" class="ov-btn" title="Defense's decaying attacker heatmap">
           <span class="ov-dot" style="background:#38bdf8;"></span>Atk Heat (Def)
         </button>
+        <button id="ovAtkRecency" class="ov-btn" title="Attack's decaying vision recency / freshness">
+          <span class="ov-dot" style="background:#2dd4bf;"></span>Atk Recency
+        </button>
         <button id="ovDefRecency" class="ov-btn" title="Defense's decaying vision recency / freshness">
           <span class="ov-dot" style="background:#c084fc;"></span>Def Recency
+        </button>
+        <button id="ovReachable" class="ov-btn" title="Flood-fill reachable cells from attacker spawn (post-walls)">
+          <span class="ov-dot" style="background:#4ade80;"></span>Reachable
+        </button>
+        <button id="ovWallGroup" class="ov-btn" title="Active 8-adjacent wall stroke during PHASE_WALLS">
+          <span class="ov-dot" style="background:#f472b6;"></span>Wall Stroke
         </button>
       </div>
     </div>
 
     <div class="card">
-      <span class="card-title">World / Seed / Time Limit</span>
+      <span class="card-title">World / Environment</span>
       <div class="row">
+        <span class="hint" style="white-space:nowrap;">Seed:</span>
         <input id="seedInput" type="number" step="1" value="42" title="PRNG Seed" />
         <button id="btnRandSeed" title="Random seed">🎲</button>
+      </div>
+      <div class="row">
+        <span class="hint" style="white-space:nowrap;">Players:</span>
+        <span class="hint" style="color:var(--blue);">Atk</span>
+        <input id="atkCountInput" type="number" min="1" max="4" step="1" value="4" title="Starting attackers" />
+        <span class="hint" style="color:var(--red);">Def</span>
+        <input id="defCountInput" type="number" min="1" max="4" step="1" value="4" title="Starting defenders (incl. VIP)" />
+      </div>
+      <div class="row">
+        <span id="wallsLabel" class="hint" style="white-space:nowrap;" title="Total wall budget (Opaque / 2-Way / 1-Way)">Walls:</span>
+        <input id="budgetOpaqueInput" type="number" min="0" max="860" step="1" value="144" title="Opaque wall budget" placeholder="Opq" />
+        <input id="budgetGlassInput" type="number" min="0" max="860" step="1" value="24" title="2-way glass budget" placeholder="2-Way" />
+        <input id="budgetOnewayInput" type="number" min="0" max="860" step="1" value="12" title="1-way glass budget" placeholder="1-Way" />
       </div>
       <div class="row">
         <span class="hint" style="white-space:nowrap;">Time limit:</span>
@@ -324,7 +350,6 @@ const PHASE_PLACE_VIP = 0;
 const PHASE_WALLS = 1;
 const PHASE_SPAWN_DEF = 2;
 const PHASE_PLAY = 3;
-const ACTION_FIRE = 12;
 
 const DIR_NAMES = ["N", "E", "S", "W"];
 const DIR_DY = [-1, 0, 1, 0];
@@ -349,6 +374,10 @@ let currentFrame = null;
 let currentGrid = null; // Uint8Array(H * W)
 let currentVis = null; // Uint8Array(N_AGENTS * H * W)
 let currentAtkExplored = null; // Uint8Array(H * W)
+let currentReachable = null; // Uint8Array(H * W)
+let currentWallGroup = null; // Uint8Array(H * W)
+let currentAtkDefPossible = null; // Uint8Array(N_DEFENDERS * H * W)
+let currentDefAtkPossible = null; // Uint8Array(N_ATTACKERS * H * W)
 let currentVipPossible = null; // Uint8Array(H * W)
 let currentAtkRecency = null; // Uint8Array(H * W), 0..255
 let currentDefRecency = null; // Uint8Array(H * W), 0..255
@@ -362,11 +391,15 @@ let pov = "god"; // "god" | "atk" | "def"
 let selectedAgent = null;
 const overlays = {
   vipPossible: false,
+  guardPossible: false,
+  atkPossible: false,
   vipHeat: false,
   atkEnemyHeat: false,
   atkRecency: false,
   defEnemyHeat: false,
   defRecency: false,
+  reachable: false,
+  wallGroup: false,
 };
 
 // TPS tracking
@@ -419,6 +452,18 @@ function applyFramePayload(data) {
   currentGrid = unpackGrid(currentFrame.grid_b64);
   currentVis = unpackVis(currentFrame.vis_b64, meta.n_agents, meta.grid_size);
   currentAtkExplored = unpackVis(currentFrame.atk_explored_b64, 1, meta.grid_size);
+  currentReachable = currentFrame.reachable_b64
+    ? unpackVis(currentFrame.reachable_b64, 1, meta.grid_size)
+    : null;
+  currentWallGroup = currentFrame.wall_group_b64
+    ? unpackVis(currentFrame.wall_group_b64, 1, meta.grid_size)
+    : null;
+  currentAtkDefPossible = currentFrame.atk_def_possible_b64
+    ? unpackVis(currentFrame.atk_def_possible_b64, meta.n_defenders, meta.grid_size)
+    : null;
+  currentDefAtkPossible = currentFrame.def_atk_possible_b64
+    ? unpackVis(currentFrame.def_atk_possible_b64, meta.n_attackers, meta.grid_size)
+    : null;
   currentVipPossible = currentFrame.atk_vip_possible_b64
     ? unpackVis(currentFrame.atk_vip_possible_b64, 1, meta.grid_size)
     : null;
@@ -444,13 +489,17 @@ function applyFramePayload(data) {
     meta.max_turns = data.max_turns;
   }
 
+  const epAtk = currentFrame.n_attackers ?? meta.n_attackers;
+  const epDef = currentFrame.n_defenders ?? meta.n_defenders;
+
   const phaseDetail = document.getElementById("phaseDetail");
   if (currentFrame.phase === PHASE_PLACE_VIP) {
-    phaseDetail.textContent = `(atk places VIP)`;
+    phaseDetail.textContent = `(def places VIP)`;
   } else if (currentFrame.phase === PHASE_WALLS) {
-    phaseDetail.textContent = `(walls ${Math.max(0, currentFrame.turn - 1)}/${meta.wall_setup_turns})`;
+    const wallTurn = meta.def_places_vip ? Math.max(0, currentFrame.turn - 1) : currentFrame.turn;
+    phaseDetail.textContent = `(walls ${wallTurn}/${meta.wall_setup_turns})`;
   } else if (currentFrame.phase === PHASE_SPAWN_DEF) {
-    phaseDetail.textContent = `(guards ${currentFrame.def_placed - 1}/${meta.n_defenders - 1})`;
+    phaseDetail.textContent = `(guards ${Math.max(0, currentFrame.def_placed - 1)}/${Math.max(0, epDef - 1)})`;
   } else {
     phaseDetail.textContent = `(play ${currentFrame.play_turn}/${meta.max_turns})`;
   }
@@ -459,13 +508,13 @@ function applyFramePayload(data) {
   document.getElementById("budgetStat").textContent = `${bOp} op · ${bG2} 2w · ${bOw} 1w`;
 
   let atkAlive = 0, defAlive = 0;
-  for (let a = 0; a < meta.n_attackers; a++) if (currentFrame.alive[a]) atkAlive++;
-  for (let a = meta.n_attackers; a < meta.n_agents; a++) if (currentFrame.alive[a]) defAlive++;
+  for (let a = 0; a < epAtk; a++) if (currentFrame.alive[a]) atkAlive++;
+  for (let a = meta.n_attackers; a < meta.n_attackers + epDef; a++) if (currentFrame.alive[a]) defAlive++;
   const vipState = currentFrame.phase === PHASE_PLACE_VIP
     ? "UNPLACED"
     : (currentFrame.alive[meta.vip_index] ? "VIP ALIVE" : "VIP DEAD");
   document.getElementById("rosterStat").textContent =
-    `Atk ${atkAlive}/${meta.n_attackers} · Def ${defAlive}/${meta.n_defenders} · ${vipState}`;
+    `Atk ${atkAlive}/${epAtk} · Def ${defAlive}/${epDef} · ${vipState}`;
 
   const badge = document.getElementById("sourceBadge");
   if (currentFrame.done) {
@@ -493,8 +542,8 @@ function applyFramePayload(data) {
       teamBadge.className = "badge live";
     }
   } else if (currentFrame.phase === PHASE_PLACE_VIP) {
-    teamBadge.textContent = "PLACE VIP (ATK)";
-    teamBadge.className = "badge atk";
+    teamBadge.textContent = "PLACE VIP (DEF)";
+    teamBadge.className = "badge def";
   } else if (currentFrame.phase === PHASE_WALLS) {
     teamBadge.textContent = "WALLS (DEF)";
     teamBadge.className = "badge def";
@@ -533,9 +582,27 @@ function updateSelectedInfo() {
   const isBlocker = currentFrame.blocker && currentFrame.blocker[selectedAgent];
   const status = !currentFrame.alive[selectedAgent] ? "DEAD" : (isBlocker ? "BLOCKER" : "OK");
   const lastAct = currentFrame.last_actions ? formatPlayAction(currentFrame.last_actions[selectedAgent]) : "—";
+  const extras = [];
+  if (currentFrame.rot_cd && currentFrame.rot_cd[selectedAgent] > 0) {
+    extras.push(`rot cd: ${currentFrame.rot_cd[selectedAgent]}`);
+  }
+  if (currentFrame.move_cd && currentFrame.move_cd[selectedAgent] > 0) {
+    extras.push(`move cd: ${currentFrame.move_cd[selectedAgent]}`);
+  }
+  if (!isAtk && !isVip && currentFrame.alive[selectedAgent] && currentFrame.stationary_turns) {
+    const st = currentFrame.stationary_turns[selectedAgent];
+    const blkReq = meta.blocker_turns ?? 2;
+    const blkMax = meta.blocker_max_turns ?? 4;
+    if (isBlocker) {
+      extras.push(`blocker ${st - blkReq + 1}/${blkMax}`);
+    } else if (st > 0) {
+      extras.push(`still ${st}/${blkReq}`);
+    }
+  }
+  const extraStr = extras.length ? ` · ${extras.join(" · ")}` : "";
   el.innerHTML =
     `<b>${label}</b> [${status}] · ` +
-    `pos (${y}, ${x}) · facing <b>${f}</b> · last: ${lastAct}`;
+    `pos (${y}, ${x}) · facing <b>${f}</b>${extraStr} · last: ${lastAct}`;
   btn.style.display = "block";
 }
 
@@ -586,7 +653,81 @@ async function fetchTurn(t) {
   }
 }
 
-async function resetWorld(seed, maxTurns) {
+function getMaxTotalWalls() {
+  if (!meta) return 860;
+  const defVal = parseInt(document.getElementById("defCountInput").value, 10);
+  const nDef = Number.isNaN(defVal)
+    ? (meta.ep_defenders ?? meta.n_defenders)
+    : Math.max(1, Math.min(meta.n_defenders, defVal));
+  return Math.max(0, meta.grid_size * meta.grid_size - meta.spawn_size * meta.spawn_size - nDef);
+}
+
+function clampWallInputs(changedEl = null) {
+  const maxTotal = getMaxTotalWalls();
+  const els = [
+    document.getElementById("budgetOpaqueInput"),
+    document.getElementById("budgetGlassInput"),
+    document.getElementById("budgetOnewayInput"),
+  ];
+  for (const el of els) el.max = maxTotal;
+
+  let vals = els.map((el) => {
+    const v = parseInt(el.value, 10);
+    return Number.isNaN(v) ? 0 : Math.max(0, Math.min(maxTotal, v));
+  });
+
+  if (changedEl && els.includes(changedEl)) {
+    const idx = els.indexOf(changedEl);
+    const otherSum = vals.reduce((acc, v, i) => (i === idx ? acc : acc + v), 0);
+    const maxForThis = Math.max(0, maxTotal - otherSum);
+    if (vals[idx] > maxForThis) vals[idx] = maxForThis;
+    if (changedEl.value !== "" || vals[idx] !== 0) {
+      changedEl.value = vals[idx];
+    }
+  } else {
+    let rem = maxTotal;
+    for (let i = 0; i < els.length; i++) {
+      const c = Math.max(0, Math.min(vals[i], rem));
+      vals[i] = c;
+      rem -= c;
+      els[i].value = c;
+    }
+  }
+  const total = vals[0] + vals[1] + vals[2];
+  const lbl = document.getElementById("wallsLabel");
+  if (lbl) lbl.title = `Total wall budget: ${total} / ${maxTotal} max placeable cells`;
+}
+
+function syncEnvInputs(m) {
+  document.getElementById("seedInput").value = m.seed;
+  document.getElementById("limitInput").value = m.max_turns;
+  const atkEl = document.getElementById("atkCountInput");
+  const defEl = document.getElementById("defCountInput");
+  atkEl.max = m.n_attackers;
+  defEl.max = m.n_defenders;
+  atkEl.value = m.ep_attackers ?? m.n_attackers;
+  defEl.value = m.ep_defenders ?? m.n_defenders;
+  if (Array.isArray(m.initial_budget) && m.initial_budget.length === 3) {
+    document.getElementById("budgetOpaqueInput").value = m.initial_budget[0];
+    document.getElementById("budgetGlassInput").value = m.initial_budget[1];
+    document.getElementById("budgetOnewayInput").value = m.initial_budget[2];
+  }
+  clampWallInputs();
+}
+
+function readEnvInputs() {
+  const parse = (id) => parseInt(document.getElementById(id).value, 10);
+  return {
+    maxTurns: parse("limitInput"),
+    nAttackers: parse("atkCountInput"),
+    nDefenders: parse("defCountInput"),
+    budgetOpaque: parse("budgetOpaqueInput"),
+    budgetGlass: parse("budgetGlassInput"),
+    budgetOneway: parse("budgetOnewayInput"),
+  };
+}
+
+async function resetWorld(seed, opts = {}) {
   const wasAuto = autoMode;
   autoMode = false;
   while (inFlight) await new Promise(r => setTimeout(r, 10));
@@ -595,16 +736,30 @@ async function resetWorld(seed, maxTurns) {
     frameCache.clear();
     const params = new URLSearchParams();
     if (seed !== undefined && !Number.isNaN(seed)) params.set("seed", seed);
-    if (maxTurns !== undefined && !Number.isNaN(maxTurns) && maxTurns > 0) {
-      params.set("max_turns", maxTurns);
+    if (opts.maxTurns !== undefined && !Number.isNaN(opts.maxTurns) && opts.maxTurns > 0) {
+      params.set("max_turns", opts.maxTurns);
+    }
+    if (opts.nAttackers !== undefined && !Number.isNaN(opts.nAttackers) && opts.nAttackers > 0) {
+      params.set("n_attackers", opts.nAttackers);
+    }
+    if (opts.nDefenders !== undefined && !Number.isNaN(opts.nDefenders) && opts.nDefenders > 0) {
+      params.set("n_defenders", opts.nDefenders);
+    }
+    if (opts.budgetOpaque !== undefined && !Number.isNaN(opts.budgetOpaque) && opts.budgetOpaque >= 0) {
+      params.set("budget_opaque", opts.budgetOpaque);
+    }
+    if (opts.budgetGlass !== undefined && !Number.isNaN(opts.budgetGlass) && opts.budgetGlass >= 0) {
+      params.set("budget_glass", opts.budgetGlass);
+    }
+    if (opts.budgetOneway !== undefined && !Number.isNaN(opts.budgetOneway) && opts.budgetOneway >= 0) {
+      params.set("budget_oneway", opts.budgetOneway);
     }
     const qs = params.toString();
     const url = qs ? `/api/reset?${qs}` : "/api/reset";
     const res = await fetch(url, { method: "POST" });
     const data = await res.json();
     meta = data;
-    document.getElementById("seedInput").value = meta.seed;
-    document.getElementById("limitInput").value = meta.max_turns;
+    syncEnvInputs(meta);
     selectedAgent = null;
     if (data.frame) frameCache.set(data.frame.turn, { max_turn: data.max_turn, max_turns: data.max_turns, frame: data.frame });
     applyFramePayload(data);
@@ -664,7 +819,7 @@ function render() {
   }
   ctx.stroke();
 
-  // Attacker 10x10 spawn zone highlight
+  // Attacker spawn zone highlight
   const sp = meta.spawn_size * cell;
   ctx.fillStyle = "rgba(77, 163, 255, 0.05)";
   ctx.fillRect(0, 0, sp, sp);
@@ -733,21 +888,46 @@ function render() {
     }
   }
 
-  // Draw optional heatmap & belief overlays (above fog-of-war, below walls & agents)
+  // Draw optional input plane & belief overlays (above fog-of-war, below walls & agents)
   const anyOverlay =
     overlays.atkRecency ||
     overlays.defRecency ||
     overlays.vipPossible ||
+    overlays.guardPossible ||
+    overlays.atkPossible ||
     overlays.atkEnemyHeat ||
     overlays.vipHeat ||
-    overlays.defEnemyHeat;
+    overlays.defEnemyHeat ||
+    overlays.reachable ||
+    overlays.wallGroup;
   if (anyOverlay) {
+    // If a specific guard or attacker is selected, solo its belief mask when the corresponding overlay is active
+    const soloGuardIdx =
+      selectedAgent !== null && selectedAgent > meta.vip_index
+        ? selectedAgent - meta.n_attackers
+        : null;
+    const soloAtkIdx =
+      selectedAgent !== null && selectedAgent < meta.n_attackers
+        ? selectedAgent
+        : null;
+
     for (let y = 0; y < G; y++) {
       for (let x = 0; x < G; x++) {
         const idx = y * G + x;
         const cx = x * cell;
         const cy = y * cell;
 
+        if (overlays.reachable && currentReachable && currentReachable[idx]) {
+          ctx.fillStyle = "rgba(74, 222, 128, 0.16)";
+          ctx.fillRect(cx, cy, cell, cell);
+        }
+        if (overlays.wallGroup && currentWallGroup && currentWallGroup[idx]) {
+          ctx.fillStyle = "rgba(244, 114, 182, 0.28)";
+          ctx.fillRect(cx, cy, cell, cell);
+          ctx.strokeStyle = "rgba(244, 114, 182, 0.75)";
+          ctx.lineWidth = 1.5;
+          ctx.strokeRect(cx + 0.5, cy + 0.5, cell - 1, cell - 1);
+        }
         if (overlays.atkRecency && currentAtkRecency) {
           const v = currentAtkRecency[idx] / 255;
           if (v > 0.01) {
@@ -768,6 +948,40 @@ function render() {
           ctx.strokeStyle = "rgba(250, 204, 21, 0.45)";
           ctx.lineWidth = 1;
           ctx.strokeRect(cx + 0.5, cy + 0.5, cell - 1, cell - 1);
+        }
+        if (overlays.guardPossible && currentAtkDefPossible) {
+          let gPoss = 0;
+          if (soloGuardIdx !== null) {
+            gPoss = currentAtkDefPossible[soloGuardIdx * stride + idx];
+          } else {
+            for (let j = 1; j < meta.n_defenders; j++) {
+              if (currentAtkDefPossible[j * stride + idx]) { gPoss = 1; break; }
+            }
+          }
+          if (gPoss) {
+            ctx.fillStyle = "rgba(251, 146, 60, 0.20)";
+            ctx.fillRect(cx, cy, cell, cell);
+            ctx.strokeStyle = "rgba(251, 146, 60, 0.42)";
+            ctx.lineWidth = 1;
+            ctx.strokeRect(cx + 0.5, cy + 0.5, cell - 1, cell - 1);
+          }
+        }
+        if (overlays.atkPossible && currentDefAtkPossible) {
+          let aPoss = 0;
+          if (soloAtkIdx !== null) {
+            aPoss = currentDefAtkPossible[soloAtkIdx * stride + idx];
+          } else {
+            for (let i = 0; i < meta.n_attackers; i++) {
+              if (currentDefAtkPossible[i * stride + idx]) { aPoss = 1; break; }
+            }
+          }
+          if (aPoss) {
+            ctx.fillStyle = "rgba(96, 165, 250, 0.20)";
+            ctx.fillRect(cx, cy, cell, cell);
+            ctx.strokeStyle = "rgba(96, 165, 250, 0.42)";
+            ctx.lineWidth = 1;
+            ctx.strokeRect(cx + 0.5, cy + 0.5, cell - 1, cell - 1);
+          }
         }
         if (overlays.atkEnemyHeat && currentAtkEnemyHeat) {
           const v = currentAtkEnemyHeat[idx] / 255;
@@ -851,16 +1065,41 @@ function render() {
 
 
   // Draw agents
+  const epAtk = currentFrame.n_attackers ?? meta.n_attackers;
+  const epDef = currentFrame.n_defenders ?? meta.n_defenders;
   for (let a = 0; a < meta.n_agents; a++) {
-    const isAlive = currentFrame.alive[a];
-    const [ay, ax] = currentFrame.pos[a];
     const isAtk = a < meta.n_attackers;
     const isVip = a === meta.vip_index;
+    // Skip pre-killed slots outside this episode's active team size
+    if (isAtk ? a >= epAtk : (a - meta.n_attackers) >= epDef) continue;
+
+    const isAlive = currentFrame.alive[a];
+    const [ay, ax] = currentFrame.pos[a];
 
     // Skip unplaced defenders during setup
     if (!isAlive && currentFrame.phase !== PHASE_PLAY) continue;
 
-    // Hide unseen enemies in Team POV (when not soloing an agent)
+    const cx = (ax + 0.5) * cell;
+    const cy = (ay + 0.5) * cell;
+    const r = cell * 0.40;
+
+    if (!isAlive) {
+      // Public death X marker (visible to both teams in all POVs per INPUT.md)
+      ctx.save();
+      ctx.strokeStyle = isAtk
+        ? "rgba(77, 163, 255, 0.55)"
+        : (isVip ? "rgba(250, 204, 21, 0.75)" : "rgba(255, 92, 108, 0.55)");
+      ctx.lineWidth = 2;
+      const d = r * 0.65;
+      ctx.beginPath();
+      ctx.moveTo(cx - d, cy - d); ctx.lineTo(cx + d, cy + d);
+      ctx.moveTo(cx + d, cy - d); ctx.lineTo(cx - d, cy + d);
+      ctx.stroke();
+      ctx.restore();
+      continue;
+    }
+
+    // Hide unseen living enemies in Team POV (when not soloing an agent)
     if (selectedAgent === null) {
       if (pov === "atk" && !isAtk) {
         let seen = false;
@@ -876,24 +1115,6 @@ function render() {
         }
         if (!seen) continue;
       }
-    }
-
-    const cx = (ax + 0.5) * cell;
-    const cy = (ay + 0.5) * cell;
-    const r = cell * 0.40;
-
-    if (!isAlive) {
-      // Faint X marker for eliminated agents
-      ctx.save();
-      ctx.strokeStyle = isVip ? "rgba(250, 204, 21, 0.7)" : "rgba(255, 92, 108, 0.45)";
-      ctx.lineWidth = 2;
-      const d = r * 0.65;
-      ctx.beginPath();
-      ctx.moveTo(cx - d, cy - d); ctx.lineTo(cx + d, cy + d);
-      ctx.moveTo(cx + d, cy - d); ctx.lineTo(cx - d, cy + d);
-      ctx.stroke();
-      ctx.restore();
-      continue;
     }
 
     const angle = DIR_ANGLES[currentFrame.facing[a]];
@@ -973,11 +1194,15 @@ document.getElementById("btnClearSel").onclick = () => {
 
 const overlayBindings = [
   ["ovVipPossible", "vipPossible"],
+  ["ovGuardPossible", "guardPossible"],
+  ["ovAtkPossible", "atkPossible"],
   ["ovVipHeat", "vipHeat"],
   ["ovAtkEnemyHeat", "atkEnemyHeat"],
-  ["ovAtkRecency", "atkRecency"],
   ["ovDefEnemyHeat", "defEnemyHeat"],
+  ["ovAtkRecency", "atkRecency"],
   ["ovDefRecency", "defRecency"],
+  ["ovReachable", "reachable"],
+  ["ovWallGroup", "wallGroup"],
 ];
 function syncOverlayButtons() {
   for (const [id, key] of overlayBindings) {
@@ -997,16 +1222,23 @@ document.getElementById("btnClearOverlays").onclick = () => {
   render();
 };
 
+for (const id of ["budgetOpaqueInput", "budgetGlassInput", "budgetOnewayInput"]) {
+  const el = document.getElementById(id);
+  el.addEventListener("input", () => clampWallInputs(el));
+  el.addEventListener("change", () => clampWallInputs(el));
+}
+document.getElementById("defCountInput").addEventListener("change", () => clampWallInputs());
+
 document.getElementById("btnReset").onclick = () => {
+  clampWallInputs();
   const s = parseInt(document.getElementById("seedInput").value, 10);
-  const lim = parseInt(document.getElementById("limitInput").value, 10);
-  resetWorld(Number.isNaN(s) ? undefined : s, Number.isNaN(lim) ? undefined : lim);
+  resetWorld(Number.isNaN(s) ? undefined : s, readEnvInputs());
 };
 document.getElementById("btnRandSeed").onclick = () => {
+  clampWallInputs();
   const s = Math.floor(Math.random() * 1_000_000);
-  const lim = parseInt(document.getElementById("limitInput").value, 10);
   document.getElementById("seedInput").value = s;
-  resetWorld(s, Number.isNaN(lim) ? undefined : lim);
+  resetWorld(s, readEnvInputs());
 };
 
 // Pure-JS local GIF89a encoder (zero network upload — encodes directly in browser RAM)
@@ -1227,7 +1459,12 @@ canvas.addEventListener("click", (e) => {
   const sy = ((e.clientY - rect.top) / rect.height) * meta.grid_size;
   let best = null;
   let bestDist = 1.6;
+  const epAtk = currentFrame.n_attackers ?? meta.n_attackers;
+  const epDef = currentFrame.n_defenders ?? meta.n_defenders;
   for (let a = 0; a < meta.n_agents; a++) {
+    const isAtk = a < meta.n_attackers;
+    if (isAtk ? a >= epAtk : (a - meta.n_attackers) >= epDef) continue;
+    if (!currentFrame.alive[a] && currentFrame.phase !== PHASE_PLAY) continue;
     const [ay, ax] = currentFrame.pos[a];
     const d = Math.hypot(ax + 0.5 - sx, ay + 0.5 - sy);
     if (d < bestDist) {
@@ -1258,10 +1495,12 @@ window.addEventListener("keydown", (e) => {
   const res = await fetch("/api/state");
   const data = await res.json();
   meta = data;
+  const ckptStr = meta.checkpoint
+    ? ` · ${meta.checkpoint}${meta.checkpoint_iter != null ? ` (it ${meta.checkpoint_iter})` : ""}`
+    : "";
   document.getElementById("gridSub").textContent =
-    `${meta.grid_size}×${meta.grid_size} block walls · setup + play · on-the-fly LOS`;
-  document.getElementById("seedInput").value = meta.seed;
-  document.getElementById("limitInput").value = meta.max_turns;
+    `${meta.grid_size}×${meta.grid_size} block walls · setup + play${ckptStr}`;
+  syncEnvInputs(meta);
   applyFramePayload(data);
   setMode(!currentFrame.done);
 })();
